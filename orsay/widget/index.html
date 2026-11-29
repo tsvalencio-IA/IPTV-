@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"><title>thIAguinho IPTV</title>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><title>thIAguinho IPTV</title>
 <link rel="stylesheet" href="style.css">
 <script src="$MANAGER_WIDGET/Common/API/Widget.js"></script>
 <script src="$MANAGER_WIDGET/Common/API/TVKeyValue.js"></script>
@@ -8,10 +8,10 @@
 <body onload="App.init()" onunload="App.close()">
 <object id="nativePlayer" classid="clsid:SAMSUNG-INFOLINK-PLAYER" style="position:absolute;width:0;height:0"></object>
 <div id="videoSurface"></div><div id="ui">
-<h1>thIAguinho IPTV <span>ORSAY • 0.101</span></h1>
+<h1>thIAguinho IPTV <span>ORSAY &#8226; 0.102</span></h1>
 <div id="status" role="status">Iniciando...</div>
-<div id="home"><button id="pair">Receber conta do celular</button><button id="setup">Digitar conta / M3U</button><button id="live">TV ao vivo</button><button id="movies">Filmes</button><button id="series">Séries</button><button id="fav">Favoritos</button><button id="test">Testar vídeo público</button></div>
-<div id="form" style="display:none"><h2>Configuração</h2><label>Servidor Xtream (HTTP ou HTTPS)</label><input id="server" type="text"><label>Usuário</label><input id="user" type="text"><label>Senha</label><input id="pass" type="password"><label>Ou endereço M3U (opcional)</label><input id="m3u" type="text"><label>Formato ao vivo</label><button id="format">MPEG-TS (.ts)</button><button id="save">Salvar e conectar</button><button id="forget">Apagar conta local</button><button id="cancel">Voltar</button></div>
-<div id="catalog" style="display:none"><h2 id="heading">Catálogo</h2><input id="search" type="text" placeholder="Pesquisar"><button id="filter">Categoria: Todas</button><button id="back">Menu</button><div id="items"></div><button id="prev">Anterior</button><button id="next">Próxima</button><span id="page"></span></div>
-<div id="foot">Setas: navegar • OK: selecionar • Voltar: retornar • Verde: favorito</div>
-</div><div id="playing" style="display:none"><div id="playTitle"></div><div id="playStatus"></div><div>Voltar: parar | Canal +/-: próximo/anterior</div></div></body></html>
+<div id="home"><button id="pair">Receber conta do celular</button><button id="setup">Digitar conta / M3U</button><button id="live">TV ao vivo</button><button id="movies">Filmes</button><button id="series">S&#233;ries</button><button id="fav">Favoritos</button><button id="diag">Diagn&#243;stico</button><button id="test">Testar v&#237;deo HTTPS</button><button id="testHttp">Testar v&#237;deo HTTP</button></div>
+<div id="form" style="display:none"><h2>Configura&#231;&#227;o</h2><label>Servidor Xtream (HTTP ou HTTPS)</label><input id="server" type="text"><label>Usu&#225;rio</label><input id="user" type="text"><label>Senha</label><input id="pass" type="password"><label>Ou endere&#231;o M3U (opcional)</label><input id="m3u" type="text"><label>Formato ao vivo</label><button id="format">MPEG-TS (.ts)</button><button id="save">Salvar e conectar</button><button id="forget">Apagar conta local</button><button id="cancel">Voltar</button></div>
+<div id="catalog" style="display:none"><h2 id="heading">Cat&#225;logo</h2><input id="search" type="text" placeholder="Pesquisar"><button id="filter">Categoria: Todas</button><button id="refresh">Atualizar lista</button><button id="back">Menu</button><div id="items"></div><button id="prev">Anterior</button><button id="next">Pr&#243;xima</button><span id="page"></span></div>
+<div id="foot">Setas: navegar &#8226; OK: selecionar &#8226; Voltar: retornar &#8226; Verde: favorito</div>
+</div><div id="playing" style="display:none"><div id="playTitle"></div><div id="playStatus"></div><div>Voltar: parar | Canal +/-: pr&#243;ximo/anterior</div></div></body></html>

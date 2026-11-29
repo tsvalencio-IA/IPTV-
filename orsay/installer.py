@@ -12,6 +12,7 @@ import struct
 import threading
 import urllib.parse
 import urllib.request
+import urllib.error
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -94,7 +95,7 @@ def page(ip, token, port, message=""):
     url="http://"+ip+(":"+str(port) if port!=80 else "")
     return ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Instalador thIAguinho IPTV</title><style>body{margin:0;background:#111827;color:#edf2f7;font:17px Arial}main{max-width:520px;margin:auto;padding:22px}h1{color:#71e1a7;font-size:26px}label{display:block;margin-top:12px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:17px Arial;margin-top:5px;border-radius:7px;border:1px solid #65758a}button{background:#71e1a7;font-weight:bold}strong{color:#71e1a7}p{line-height:1.45}</style><main>
-<h1>thIAguinho IPTV • Samsung Orsay</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p>"""+html.escape(message)+"""</p>
+<h1>thIAguinho IPTV • Samsung Orsay 0.102</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
 <form method="POST" action="/setup"><input type="hidden" name="csrf" value=\""""+html.escape(token)+"""\">
 <label>Servidor Xtream</label><input name="server" type="url" placeholder="https://servidor.exemplo" autocomplete="off">
 <label>Usuário</label><input name="user" autocomplete="off"><label>Senha</label><input name="pass" type="password" autocomplete="off">
@@ -107,7 +108,7 @@ def page(ip, token, port, message=""):
 class State:
     def __init__(self,ip,port,tv_ip=None):
         self.ip=ip; self.port=port; self.tv_ip=tv_ip; self.lock=threading.Lock()
-        self.token=secrets.token_urlsafe(32); self.csrf=secrets.token_urlsafe(32); self.account=None; self.paired=False
+        self.token=secrets.token_urlsafe(32); self.csrf=secrets.token_urlsafe(32); self.account=None; self.paired=False; self.last=""
         origin="http://"+ip+(":"+str(port) if port!=80 else "")
         self.zip=build({"pair":origin+"/pair/"+self.token,"relay":origin+"/relay/"+self.token})
         self.xml=manifest(ip,len(self.zip),port)
@@ -128,6 +129,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.command!="HEAD":
             try: self.wfile.write(body)
             except (BrokenPipeError,ConnectionResetError): pass
+    def phone_reply(self,code,body,mime="text/plain; charset=utf-8"):
+        q=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        callback=q.get("callback",[""])[0]
+        if callback:
+            if not re.fullmatch(r"thiPhone[0-9]{1,12}",callback): return self.reply(400,b"Callback invalido")
+            value=body.decode("utf-8",errors="replace")
+            packet={"ok":code==200,"body":value if code==200 else None,"error":value if code!=200 else None}
+            script=callback+"("+json.dumps(packet,ensure_ascii=True)+");"
+            return self.reply(200,script.encode("ascii"),"application/javascript; charset=utf-8")
+        return self.reply(code,body,mime,True)
     def private(self):
         return self.client_address[0]=="127.0.0.1"
     def do_HEAD(self):
@@ -137,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
         u=urllib.parse.urlsplit(self.path); path=u.path; peer=self.client_address[0]
         if path in ("/","/setup"):
             if not self.private(): return self.reply(403,b"Use o navegador do proprio celular.")
-            return self.reply(200,page(st.ip,st.csrf,st.port),"text/html; charset=utf-8")
+            return self.reply(200,page(st.ip,st.csrf,st.port,("Conta salva no celular; "+("TV recebeu a conta." if st.paired else "aguardando TV.") if st.account else "Nenhuma conta salva ainda.")+(" | "+st.last if st.last else "")),"text/html; charset=utf-8")
         if path=="/widgetlist.xml":
             return self.reply(200,st.xml,"text/xml; charset=utf-8")
         if path=="/"+APP:
@@ -150,11 +161,11 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/pair/"+st.token and self.command=="GET":
             with st.lock:
                 if not st.allowed(peer): return self.reply(404,b"Conta indisponivel",cors=True)
-                if st.paired: return self.reply(409,b"Conta ja recebida; salve novamente no celular para repetir.",cors=True)
+                if st.paired and not urllib.parse.parse_qs(u.query).get("callback"): return self.reply(409,b"Conta ja recebida; salve novamente no celular para repetir.",cors=True)
                 body=json.dumps(st.account,ensure_ascii=True).encode()
                 st.paired=True
             print("Conta enviada a TV vinculada.",flush=True)
-            return self.reply(200,body,"application/json",True)
+            return self.phone_reply(200,body,"application/json; charset=utf-8")
         if path=="/relay/"+st.token and self.command=="GET":
             with st.lock:
                 if not st.allowed(peer) or not st.paired: return self.reply(404,b"Conta indisponivel",cors=True)
@@ -173,12 +184,20 @@ class Handler(BaseHTTPRequestHandler):
                         if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
                         params["series_id"]=sid
                     url=account["server"]+"/player_api.php?"+urllib.parse.urlencode(params)
-                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.101"})
-                with urllib.request.urlopen(request,timeout=15) as resp: body=resp.read(LIMIT+1)
+                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.102","Accept":"application/json, text/plain, */*"})
+                with urllib.request.urlopen(request,timeout=25) as resp: body=resp.read(LIMIT+1)
                 if len(body)>LIMIT: return self.reply(413,b"Catalogo muito grande",cors=True)
-                return self.reply(200,body,"text/plain; charset=utf-8" if action=="m3u" else "application/json",True)
-            except Exception:
-                return self.reply(502,b"Fornecedor indisponivel ou TLS invalido",cors=True)
+                st.last=action+": fornecedor HTTP 200"
+                print(st.last,flush=True)
+                return self.phone_reply(200,body,"text/plain; charset=utf-8" if action=="m3u" else "application/json; charset=utf-8")
+            except urllib.error.HTTPError as e:
+                st.last=action+": fornecedor HTTP "+str(e.code)
+                print(st.last,flush=True)
+                return self.phone_reply(502,st.last.encode())
+            except Exception as e:
+                st.last=action+": falha "+type(e).__name__
+                print(st.last,flush=True)
+                return self.phone_reply(502,st.last.encode())
         return self.reply(404,b"Nao encontrado")
     def do_POST(self):
         if not self.private() or self.path!="/setup": return self.reply(403,b"Proibido")
@@ -191,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
             c=account_from(form)
         except (ValueError,UnicodeError): return self.reply(400,page(st.ip,st.csrf,st.port,"Dados inválidos. Confira os campos."),"text/html; charset=utf-8")
         with st.lock:
-            st.account=c; st.paired=False
+            st.account=c; st.paired=False; st.last=""
         return self.reply(200,page(st.ip,st.csrf,st.port,"Conta pronta. Sincronize e abra o aplicativo na TV."),"text/html; charset=utf-8")
 
 def self_test():
@@ -202,6 +221,7 @@ def self_test():
         assert ET.fromstring(z.read("config.xml")).findtext("type")=="user"
         assert z.read("bootstrap.js")==b"var ORSAY_BOOT = {};\n"
         assert z.read("icon/icon.png").startswith(b"\x89PNG")
+        assert z.read("index.html").isascii() and z.read("app.js").isascii()
     assert ET.fromstring(manifest("192.168.1.9",len(data))).find(".//compression").attrib["size"]==str(len(data))
     assert valid_url("https://example.com:443") and not valid_url("https://a:b@example.com")
     assert account_from({"server":["https://example.com"],"user":["demo"],"pass":["fake"]})["format"]=="ts"
@@ -219,9 +239,11 @@ def self_test():
             urllib.request.urlopen(origin+"/pair/"+st.token)
             raise AssertionError("pairing should be single-use")
         except urllib.error.HTTPError as e: assert e.code==409
+        packet=urllib.request.urlopen(origin+"/pair/"+st.token+"?callback=thiPhone1").read().decode("ascii")
+        assert json.loads(packet[len("thiPhone1("):-2])["ok"] is True
     finally:
         server.shutdown(); server.server_close(); worker.join()
-    print("OK: ZIP, manifesto, validação e pareamento HTTP local.")
+    print("OK: ZIP, manifesto, validação e pareamento HTTP local (dados fictícios).")
 
 def main():
     p=argparse.ArgumentParser()

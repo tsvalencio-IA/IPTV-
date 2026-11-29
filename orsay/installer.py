@@ -22,10 +22,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 WIDGET = ROOT / "widget"
 APP = "thIAguinhoIPTV.zip"
-VERSION = "0.107"
+VERSION = "0.108"
 PACKAGE = APP
 ACTIONS = {"get_live_streams", "get_live_categories", "get_vod_streams",
-           "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "get_short_epg", "m3u"}
+           "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "get_vod_info", "get_short_epg", "m3u"}
 LIMIT = 32 * 1024 * 1024
 
 def png_icon():
@@ -97,7 +97,7 @@ def page(ip, token, port, message=""):
     url="http://"+ip+(":"+str(port) if port!=80 else "")
     return ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Instalador thIAguinho IPTV</title><style>body{margin:0;background:#111827;color:#edf2f7;font:17px Arial}main{max-width:520px;margin:auto;padding:22px}h1{color:#71e1a7;font-size:26px}label{display:block;margin-top:12px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:17px Arial;margin-top:5px;border-radius:7px;border:1px solid #65758a}button{background:#71e1a7;font-weight:bold}strong{color:#71e1a7}p{line-height:1.45}</style><main>
-<h1>thIAguinho IPTV • Samsung Orsay 0.107</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
+<h1>thIAguinho IPTV • Samsung Orsay 0.108</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>Se a conta e as listas ja estao gravadas na TV, para atualizar somente o aplicativo nao preencha os campos. Para importar episodios e catalogos, preencha a conta uma vez nesta sessao.</p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
 <form method="POST" action="/setup"><input type="hidden" name="csrf" value=\""""+html.escape(token)+"""\">
 <label>Servidor Xtream</label><input name="server" type="url" placeholder="https://servidor.exemplo" autocomplete="off">
 <label>Usuário</label><input name="user" autocomplete="off"><label>Senha</label><input name="pass" type="password" autocomplete="off">
@@ -193,14 +193,24 @@ class Handler(BaseHTTPRequestHandler):
                         sid=q.get("series_id",[""])[0]
                         if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
                         params["series_id"]=sid
+                    if action=="get_vod_info":
+                        sid=q.get("vod_id",[""])[0]
+                        if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
+                        params["vod_id"]=sid
                     if action=="get_short_epg":
                         sid=q.get("stream_id",[""])[0]
                         if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
                         params["stream_id"]=sid; params["limit"]="4"
                     url=account["server"]+"/player_api.php?"+urllib.parse.urlencode(params)
-                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.107","Accept":"application/json, text/plain, */*"})
+                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.108","Accept":"application/json, text/plain, */*"})
                 with urllib.request.urlopen(request,timeout=25) as resp: body=resp.read(LIMIT+1)
                 if len(body)>LIMIT: return self.reply(413,b"Catalogo muito grande",cors=True)
+                if action=="get_series_info":
+                    payload=json.loads(body)
+                    if not isinstance(payload,dict) or not isinstance(payload.get("episodes"),(dict,list)): raise ValueError("invalid episodes")
+                    groups=payload["episodes"]
+                    if isinstance(groups,list): groups={str(i):rows for i,rows in enumerate(groups)}
+                    body=json.dumps({"episodes":{str(k):[{f:r[f] for f in ("id","title","episode_num","container_extension","direct_source") if f in r} for r in rows if isinstance(r,dict)] for k,rows in groups.items() if isinstance(rows,list)}},ensure_ascii=True,separators=(",",":")).encode()
                 st.last=action+": fornecedor HTTP 200"
                 print(st.last,flush=True)
                 return self.phone_reply(200,body,"text/plain; charset=utf-8" if action=="m3u" else "application/json; charset=utf-8")

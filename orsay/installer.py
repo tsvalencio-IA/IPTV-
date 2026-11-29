@@ -22,8 +22,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 WIDGET = ROOT / "widget"
 APP = "thIAguinhoIPTV.zip"
+VERSION = "0.103"
+PACKAGE = "thIAguinhoIPTV-0103.zip"
 ACTIONS = {"get_live_streams", "get_live_categories", "get_vod_streams",
-           "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "m3u"}
+           "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "get_short_epg", "m3u"}
 LIMIT = 32 * 1024 * 1024
 
 def png_icon():
@@ -54,13 +56,13 @@ def build(boot=None):
         z.writestr("bootstrap.js","var ORSAY_BOOT = "+json.dumps(boot or {},ensure_ascii=True)+";\n")
     return b.getvalue()
 
-def manifest(ip, size, port=80):
+def manifest(ip, size, port=80, fresh=False):
     root=ET.Element("rsp",stat="ok")
-    widget=ET.SubElement(ET.SubElement(root,"list"),"widget",id="ThiaguinhoIPTV")
-    ET.SubElement(widget,"title").text="thIAguinho IPTV"
+    widget=ET.SubElement(ET.SubElement(root,"list"),"widget",id="ThiaguinhoIPTV0103" if fresh else "ThiaguinhoIPTV")
+    ET.SubElement(widget,"title").text="thIAguinho IPTV "+VERSION
     ET.SubElement(widget,"compression",size=str(size),type="zip")
     ET.SubElement(widget,"description").text="Reprodutor IPTV pessoal para Samsung Orsay"
-    ET.SubElement(widget,"download").text="http://"+ip+(":"+str(port) if port!=80 else "")+"/"+APP
+    ET.SubElement(widget,"download").text="http://"+ip+(":"+str(port) if port!=80 else "")+"/"+PACKAGE
     return b'<?xml version="1.0" encoding="UTF-8"?>\n'+ET.tostring(root,encoding="utf-8")
 
 def local_ip():
@@ -95,7 +97,7 @@ def page(ip, token, port, message=""):
     url="http://"+ip+(":"+str(port) if port!=80 else "")
     return ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Instalador thIAguinho IPTV</title><style>body{margin:0;background:#111827;color:#edf2f7;font:17px Arial}main{max-width:520px;margin:auto;padding:22px}h1{color:#71e1a7;font-size:26px}label{display:block;margin-top:12px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:17px Arial;margin-top:5px;border-radius:7px;border:1px solid #65758a}button{background:#71e1a7;font-weight:bold}strong{color:#71e1a7}p{line-height:1.45}</style><main>
-<h1>thIAguinho IPTV • Samsung Orsay 0.102</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
+<h1>thIAguinho IPTV • Samsung Orsay 0.103</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
 <form method="POST" action="/setup"><input type="hidden" name="csrf" value=\""""+html.escape(token)+"""\">
 <label>Servidor Xtream</label><input name="server" type="url" placeholder="https://servidor.exemplo" autocomplete="off">
 <label>Usuário</label><input name="user" autocomplete="off"><label>Senha</label><input name="pass" type="password" autocomplete="off">
@@ -106,12 +108,12 @@ def page(ip, token, port, message=""):
 <p>Servidor: """+html.escape(url)+"""</p></main></html>""").encode()
 
 class State:
-    def __init__(self,ip,port,tv_ip=None):
+    def __init__(self,ip,port,tv_ip=None,fresh=False):
         self.ip=ip; self.port=port; self.tv_ip=tv_ip; self.lock=threading.Lock()
         self.token=secrets.token_urlsafe(32); self.csrf=secrets.token_urlsafe(32); self.account=None; self.paired=False; self.last=""
         origin="http://"+ip+(":"+str(port) if port!=80 else "")
         self.zip=build({"pair":origin+"/pair/"+self.token,"relay":origin+"/relay/"+self.token})
-        self.xml=manifest(ip,len(self.zip),port)
+        self.xml=manifest(ip,len(self.zip),port,fresh)
     def allowed(self,ip):
         return ip==self.tv_ip and self.account is not None
 
@@ -151,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,page(st.ip,st.csrf,st.port,("Conta salva no celular; "+("TV recebeu a conta." if st.paired else "aguardando TV.") if st.account else "Nenhuma conta salva ainda.")+(" | "+st.last if st.last else "")),"text/html; charset=utf-8")
         if path=="/widgetlist.xml":
             return self.reply(200,st.xml,"text/xml; charset=utf-8")
-        if path=="/"+APP:
+        if path in ("/"+APP,"/"+PACKAGE):
             with st.lock:
                 if self.command=="GET" and peer!="127.0.0.1" and not st.tv_ip:
                     st.tv_ip=peer
@@ -183,8 +185,12 @@ class Handler(BaseHTTPRequestHandler):
                         sid=q.get("series_id",[""])[0]
                         if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
                         params["series_id"]=sid
+                    if action=="get_short_epg":
+                        sid=q.get("stream_id",[""])[0]
+                        if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
+                        params["stream_id"]=sid; params["limit"]="4"
                     url=account["server"]+"/player_api.php?"+urllib.parse.urlencode(params)
-                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.102","Accept":"application/json, text/plain, */*"})
+                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.103","Accept":"application/json, text/plain, */*"})
                 with urllib.request.urlopen(request,timeout=25) as resp: body=resp.read(LIMIT+1)
                 if len(body)>LIMIT: return self.reply(413,b"Catalogo muito grande",cors=True)
                 st.last=action+": fornecedor HTTP 200"
@@ -223,6 +229,8 @@ def self_test():
         assert z.read("icon/icon.png").startswith(b"\x89PNG")
         assert z.read("index.html").isascii() and z.read("app.js").isascii()
     assert ET.fromstring(manifest("192.168.1.9",len(data))).find(".//compression").attrib["size"]==str(len(data))
+    assert ET.fromstring(manifest("192.168.1.9",len(data))).find(".//download").text.endswith(PACKAGE)
+    assert ET.fromstring(manifest("192.168.1.9",len(data),fresh=True)).find(".//widget").attrib["id"]=="ThiaguinhoIPTV0103"
     assert valid_url("https://example.com:443") and not valid_url("https://a:b@example.com")
     assert account_from({"server":["https://example.com"],"user":["demo"],"pass":["fake"]})["format"]=="ts"
     st=State("127.0.0.1",80,"127.0.0.1")
@@ -248,7 +256,7 @@ def self_test():
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--build",type=Path); p.add_argument("--self-test",action="store_true")
-    p.add_argument("--ip"); p.add_argument("--tv-ip"); p.add_argument("--port",type=int,default=80)
+    p.add_argument("--fresh",action="store_true",help="Novo ID do widget se a TV mantiver a versao anterior"); p.add_argument("--ip"); p.add_argument("--tv-ip"); p.add_argument("--port",type=int,default=80)
     a=p.parse_args()
     if a.self_test: self_test(); return
     if a.build:
@@ -267,10 +275,11 @@ def main():
     except OSError as e:
         print("FALHA ao abrir porta",a.port,":",e)
         print("Não altere o firmware nem faça root. Envie este erro para definirmos a alternativa."); return
-    server.state=State(ip,a.port,a.tv_ip)
+    server.state=State(ip,a.port,a.tv_ip,a.fresh)
     suffix=":"+str(a.port) if a.port!=80 else ""
     print("\nINSTALADOR thIAguinho IPTV — mantenha esta tela aberta.")
     print("Abra no navegador do celular: http://127.0.0.1"+suffix+"/setup")
+    print("Versao do pacote:",VERSION)
     print("IP para digitar na TV:",ip)
     print("Celular e TV devem estar na mesma rede privada. Ctrl+C para desligar.")
     try:

@@ -205,12 +205,7 @@ class Handler(BaseHTTPRequestHandler):
                 request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.108","Accept":"application/json, text/plain, */*"})
                 with urllib.request.urlopen(request,timeout=25) as resp: body=resp.read(LIMIT+1)
                 if len(body)>LIMIT: return self.reply(413,b"Catalogo muito grande",cors=True)
-                if action=="get_series_info":
-                    payload=json.loads(body)
-                    if not isinstance(payload,dict) or not isinstance(payload.get("episodes"),(dict,list)): raise ValueError("invalid episodes")
-                    groups=payload["episodes"]
-                    if isinstance(groups,list): groups={str(i):rows for i,rows in enumerate(groups)}
-                    body=json.dumps({"episodes":{str(k):[{f:r[f] for f in ("id","title","episode_num","container_extension","direct_source") if f in r} for r in rows if isinstance(r,dict)] for k,rows in groups.items() if isinstance(rows,list)}},ensure_ascii=True,separators=(",",":")).encode()
+                if action!="m3u": body=compact_payload(action,body)
                 st.last=action+": fornecedor HTTP 200"
                 print(st.last,flush=True)
                 return self.phone_reply(200,body,"text/plain; charset=utf-8" if action=="m3u" else "application/json; charset=utf-8")
@@ -237,7 +232,39 @@ class Handler(BaseHTTPRequestHandler):
             st.account=c; st.paired=False; st.last=""
         return self.reply(200,page(st.ip,st.csrf,st.port,"Conta pronta. Sincronize e abra o aplicativo na TV."),"text/html; charset=utf-8")
 
+def compact_payload(action,body):
+    """Reduce metadata before crossing the legacy TV network connection."""
+    value=json.loads(body)
+    def fields(row,keys):
+        return {k:row[k] for k in keys if k in row and isinstance(row[k],(str,int,float,bool,type(None)))}
+    if action=="get_series_info":
+        if not isinstance(value,dict) or not isinstance(value.get("episodes"),(dict,list)): raise ValueError("invalid episodes")
+        groups=value["episodes"]
+        if isinstance(groups,list): groups={str(i):rows for i,rows in enumerate(groups)}
+        out={}
+        for k,rows in groups.items():
+            if not isinstance(rows,list): continue
+            for r in rows:
+                if not isinstance(r,dict) or not re.fullmatch(r"[0-9]{1,20}",str(r.get("id",""))): continue
+                season=str(r.get("season",k))
+                if not re.fullmatch(r"[0-9]{1,8}",season): season=str(k)
+                out.setdefault(season,[]).append(fields(r,("id","title","episode_num","container_extension","direct_source")))
+        result={"episodes":out}
+    elif action=="get_vod_info":
+        if not isinstance(value,dict) or not isinstance(value.get("movie_data"),dict): raise ValueError("invalid VOD")
+        result={"movie_data":fields(value["movie_data"],("stream_id","container_extension","direct_source"))}
+    elif action=="get_short_epg":
+        if not isinstance(value,dict) or not isinstance(value.get("epg_listings"),list): raise ValueError("invalid EPG")
+        result={"epg_listings":[fields(r,("title","description","start","end","start_timestamp","stop_timestamp")) for r in value["epg_listings"][:12] if isinstance(r,dict)]}
+    else:
+        if not isinstance(value,list): raise ValueError("invalid catalog")
+        keys=("category_id","category_name") if action.endswith("_categories") else ("series_id","name","title","category_id") if action=="get_series" else ("stream_id","name","title","category_id","container_extension","stream_icon","direct_source")
+        result=[fields(r,keys) for r in value if isinstance(r,dict)]
+    return json.dumps(result,ensure_ascii=True,separators=(",",":")).encode()
+
 def self_test():
+    assert json.loads(compact_payload("get_series_info",b'{"episodes":{"1":[{"id":12,"title":"Pilot","season":1,"container_extension":"mp4","unused":"x"}]}}'))=={"episodes":{"1":[{"id":12,"title":"Pilot","container_extension":"mp4"}]}}
+    assert json.loads(compact_payload("get_vod_streams",b'[{"stream_id":1,"name":"Demo","container_extension":"mkv","plot":"large"}]'))==[{"stream_id":1,"name":"Demo","container_extension":"mkv"}]
     data=build()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         assert z.testzip() is None

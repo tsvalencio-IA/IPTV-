@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Local-only Orsay installation server; standard library, no external dependencies."""
+import argparse
+import html
+import io
+import ipaddress
+import json
+import re
+import secrets
+import socket
+import struct
+import threading
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+WIDGET = ROOT / "widget"
+APP = "thIAguinhoIPTV.zip"
+ACTIONS = {"get_live_streams", "get_live_categories", "get_vod_streams",
+           "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "m3u"}
+LIMIT = 32 * 1024 * 1024
+
+def png_icon():
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name+data)&0xffffffff)
+    rows = []
+    for y in range(95):
+        row = bytearray()
+        for x in range(115):
+            c = (16,24,38)
+            if 12 <= x <= 102 and 12 <= y <= 72:
+                c = (83,220,159) if (x<17 or x>97 or y<17 or y>67) else (31,50,67)
+            if 43 <= x <= 74 and 25 <= y <= 60 and abs(y-42)<= (74-x)*0.55:
+                c = (83,220,159)
+            if 42 <= x <= 72 and 78 <= y <= 83:
+                c = (83,220,159)
+            row.extend(c)
+        rows.append(b"\x00"+bytes(row))
+    return (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",115,95,8,2,0,0,0))
+            +chunk(b"IDAT",zlib.compress(b"".join(rows)))+chunk(b"IEND",b""))
+
+def build(boot=None):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in ("index.html", "config.xml", "widget.info", "app.js", "style.css"):
+            z.writestr(name,(WIDGET/name).read_bytes())
+        z.writestr("icon/icon.png",png_icon())
+        z.writestr("bootstrap.js","var ORSAY_BOOT = "+json.dumps(boot or {},ensure_ascii=True)+";\n")
+    return b.getvalue()
+
+def manifest(ip, size, port=80):
+    root=ET.Element("rsp",stat="ok")
+    widget=ET.SubElement(ET.SubElement(root,"list"),"widget",id="ThiaguinhoIPTV")
+    ET.SubElement(widget,"title").text="thIAguinho IPTV"
+    ET.SubElement(widget,"compression",size=str(size),type="zip")
+    ET.SubElement(widget,"description").text="Reprodutor IPTV pessoal para Samsung Orsay"
+    ET.SubElement(widget,"download").text="http://"+ip+(":"+str(port) if port!=80 else "")+"/"+APP
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n'+ET.tostring(root,encoding="utf-8")
+
+def local_ip():
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1",9))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+def valid_url(value):
+    if len(value)>4096 or any(ch.isspace() for ch in value):
+        return False
+    try:
+        p=urllib.parse.urlsplit(value)
+        return p.scheme in ("http","https") and bool(p.hostname) and not p.username and not p.password and not p.fragment and (p.port is None or 1<=p.port<=65535)
+    except ValueError:
+        return False
+
+def account_from(form):
+    get=lambda k:form.get(k,[""])[0].strip()
+    c={"server":get("server").rstrip("/"),"user":get("user"),"pass":get("pass"),"m3u":get("m3u"),"format":get("format")}
+    if c["format"] not in ("ts","m3u8"): c["format"]="ts"
+    if len(c["user"])>512 or len(c["pass"])>512: raise ValueError()
+    if c["m3u"]:
+        if not valid_url(c["m3u"]): raise ValueError()
+    elif not valid_url(c["server"]) or urllib.parse.urlsplit(c["server"]).query or not c["user"] or not c["pass"]:
+        raise ValueError()
+    return c
+
+def page(ip, token, port, message=""):
+    url="http://"+ip+(":"+str(port) if port!=80 else "")
+    return ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Instalador thIAguinho IPTV</title><style>body{margin:0;background:#111827;color:#edf2f7;font:17px Arial}main{max-width:520px;margin:auto;padding:22px}h1{color:#71e1a7;font-size:26px}label{display:block;margin-top:12px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:17px Arial;margin-top:5px;border-radius:7px;border:1px solid #65758a}button{background:#71e1a7;font-weight:bold}strong{color:#71e1a7}p{line-height:1.45}</style><main>
+<h1>thIAguinho IPTV • Samsung Orsay</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p>"""+html.escape(message)+"""</p>
+<form method="POST" action="/setup"><input type="hidden" name="csrf" value=\""""+html.escape(token)+"""\">
+<label>Servidor Xtream</label><input name="server" type="url" placeholder="https://servidor.exemplo" autocomplete="off">
+<label>Usuário</label><input name="user" autocomplete="off"><label>Senha</label><input name="pass" type="password" autocomplete="off">
+<label>OU endereço M3U</label><input name="m3u" type="url" autocomplete="off">
+<label>Formato ao vivo</label><select name="format"><option value="ts">MPEG-TS</option><option value="m3u8">HLS</option></select><button>Salvar conta temporariamente</button></form>
+<p>A conta fica apenas na memória deste instalador. A transferência para a TV usa HTTP local (sem criptografia). A TV tenta salvar a conta localmente. Não feche o Termux antes de abrir e testar o aplicativo.</p>
+<p>Se a lista não carregar diretamente, o celular pode auxiliar nas consultas enquanto este servidor estiver aberto. A reprodução continua direta na TV.</p>
+<p>Servidor: """+html.escape(url)+"""</p></main></html>""").encode()
+
+class State:
+    def __init__(self,ip,port,tv_ip=None):
+        self.ip=ip; self.port=port; self.tv_ip=tv_ip; self.lock=threading.Lock()
+        self.token=secrets.token_urlsafe(32); self.csrf=secrets.token_urlsafe(32); self.account=None; self.paired=False
+        origin="http://"+ip+(":"+str(port) if port!=80 else "")
+        self.zip=build({"pair":origin+"/pair/"+self.token,"relay":origin+"/relay/"+self.token})
+        self.xml=manifest(ip,len(self.zip),port)
+    def allowed(self,ip):
+        return ip==self.tv_ip and self.account is not None
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        # Never log request URLs, credentials or pairing tokens.
+        pass
+    def reply(self, code, body, mime="text/plain; charset=utf-8",cors=False):
+        self.send_response(code)
+        self.send_header("Content-Type",mime); self.send_header("Content-Length",str(len(body)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        if cors: self.send_header("Access-Control-Allow-Origin","*")
+        self.end_headers()
+        if self.command!="HEAD":
+            try: self.wfile.write(body)
+            except (BrokenPipeError,ConnectionResetError): pass
+    def private(self):
+        return self.client_address[0]=="127.0.0.1"
+    def do_HEAD(self):
+        self.do_GET()
+    def do_GET(self):
+        st=self.server.state
+        u=urllib.parse.urlsplit(self.path); path=u.path; peer=self.client_address[0]
+        if path in ("/","/setup"):
+            if not self.private(): return self.reply(403,b"Use o navegador do proprio celular.")
+            return self.reply(200,page(st.ip,st.csrf,st.port),"text/html; charset=utf-8")
+        if path=="/widgetlist.xml":
+            return self.reply(200,st.xml,"text/xml; charset=utf-8")
+        if path=="/"+APP:
+            with st.lock:
+                if self.command=="GET" and peer!="127.0.0.1" and not st.tv_ip:
+                    st.tv_ip=peer
+                    print("TV solicitou o ZIP. IP vinculado:",peer,flush=True)
+                if st.tv_ip and peer not in (st.tv_ip,"127.0.0.1"): return self.reply(403,b"TV diferente.")
+            return self.reply(200,st.zip,"application/zip")
+        if path=="/pair/"+st.token and self.command=="GET":
+            with st.lock:
+                if not st.allowed(peer): return self.reply(404,b"Conta indisponivel",cors=True)
+                if st.paired: return self.reply(409,b"Conta ja recebida; salve novamente no celular para repetir.",cors=True)
+                body=json.dumps(st.account,ensure_ascii=True).encode()
+                st.paired=True
+            print("Conta enviada a TV vinculada.",flush=True)
+            return self.reply(200,body,"application/json",True)
+        if path=="/relay/"+st.token and self.command=="GET":
+            with st.lock:
+                if not st.allowed(peer) or not st.paired: return self.reply(404,b"Conta indisponivel",cors=True)
+                account=dict(st.account)
+            q=urllib.parse.parse_qs(u.query); action=q.get("action",[""])[0]
+            if action not in ACTIONS: return self.reply(400,b"Acao invalida",cors=True)
+            try:
+                if action=="m3u":
+                    url=account["m3u"]
+                    if not url: raise ValueError()
+                else:
+                    if account["m3u"]: raise ValueError()
+                    params={"username":account["user"],"password":account["pass"],"action":action}
+                    if action=="get_series_info":
+                        sid=q.get("series_id",[""])[0]
+                        if not re.fullmatch(r"[0-9]{1,20}",sid): raise ValueError()
+                        params["series_id"]=sid
+                    url=account["server"]+"/player_api.php?"+urllib.parse.urlencode(params)
+                request=urllib.request.Request(url,headers={"User-Agent":"thiaguinho-orsay/0.101"})
+                with urllib.request.urlopen(request,timeout=15) as resp: body=resp.read(LIMIT+1)
+                if len(body)>LIMIT: return self.reply(413,b"Catalogo muito grande",cors=True)
+                return self.reply(200,body,"text/plain; charset=utf-8" if action=="m3u" else "application/json",True)
+            except Exception:
+                return self.reply(502,b"Fornecedor indisponivel ou TLS invalido",cors=True)
+        return self.reply(404,b"Nao encontrado")
+    def do_POST(self):
+        if not self.private() or self.path!="/setup": return self.reply(403,b"Proibido")
+        st=self.server.state
+        try:
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=16384: raise ValueError()
+            form=urllib.parse.parse_qs(self.rfile.read(size).decode("utf-8"),keep_blank_values=True)
+            if not secrets.compare_digest(form.get("csrf",[""])[0],st.csrf): return self.reply(403,b"Token invalido")
+            c=account_from(form)
+        except (ValueError,UnicodeError): return self.reply(400,page(st.ip,st.csrf,st.port,"Dados inválidos. Confira os campos."),"text/html; charset=utf-8")
+        with st.lock:
+            st.account=c; st.paired=False
+        return self.reply(200,page(st.ip,st.csrf,st.port,"Conta pronta. Sincronize e abra o aplicativo na TV."),"text/html; charset=utf-8")
+
+def self_test():
+    data=build()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        assert z.testzip() is None
+        assert set(z.namelist())=={"index.html","config.xml","widget.info","app.js","style.css","icon/icon.png","bootstrap.js"}
+        assert ET.fromstring(z.read("config.xml")).findtext("type")=="user"
+        assert z.read("bootstrap.js")==b"var ORSAY_BOOT = {};\n"
+        assert z.read("icon/icon.png").startswith(b"\x89PNG")
+    assert ET.fromstring(manifest("192.168.1.9",len(data))).find(".//compression").attrib["size"]==str(len(data))
+    assert valid_url("https://example.com:443") and not valid_url("https://a:b@example.com")
+    assert account_from({"server":["https://example.com"],"user":["demo"],"pass":["fake"]})["format"]=="ts"
+    st=State("127.0.0.1",80,"127.0.0.1")
+    server=ThreadingHTTPServer(("127.0.0.1",0),Handler); server.state=st
+    worker=threading.Thread(target=server.serve_forever,daemon=True); worker.start()
+    origin="http://127.0.0.1:"+str(server.server_port)
+    try:
+        assert urllib.request.urlopen(origin+"/widgetlist.xml").read()==st.xml
+        assert urllib.request.urlopen(origin+"/"+APP).read()==st.zip
+        form=urllib.parse.urlencode({"csrf":st.csrf,"server":"https://example.com","user":"fake","pass":"fake"}).encode()
+        assert b"Conta pronta" in urllib.request.urlopen(origin+"/setup",data=form).read()
+        assert json.loads(urllib.request.urlopen(origin+"/pair/"+st.token).read())["user"]=="fake"
+        try:
+            urllib.request.urlopen(origin+"/pair/"+st.token)
+            raise AssertionError("pairing should be single-use")
+        except urllib.error.HTTPError as e: assert e.code==409
+    finally:
+        server.shutdown(); server.server_close(); worker.join()
+    print("OK: ZIP, manifesto, validação e pareamento HTTP local.")
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--build",type=Path); p.add_argument("--self-test",action="store_true")
+    p.add_argument("--ip"); p.add_argument("--tv-ip"); p.add_argument("--port",type=int,default=80)
+    a=p.parse_args()
+    if a.self_test: self_test(); return
+    if a.build:
+        a.build.mkdir(parents=True,exist_ok=True)
+        (a.build/APP).write_bytes(build())
+        print("ZIP criado:",a.build/APP); return
+    try:
+        ip=str(ipaddress.IPv4Address(a.ip or local_ip()))
+        if a.tv_ip: ipaddress.IPv4Address(a.tv_ip)
+        if ipaddress.IPv4Address(ip).is_loopback or ipaddress.IPv4Address(ip).is_unspecified: raise ValueError()
+    except (OSError,ValueError):
+        print("Não consegui detectar o IP Wi-Fi. Veja nas configurações do celular e execute novamente com --ip SEU_IP."); return
+    if a.port!=80:
+        print("ATENÇÃO: a TV pode aceitar apenas porta 80. Porta alternativa serve para diagnóstico.")
+    try: server=ThreadingHTTPServer(("0.0.0.0",a.port),Handler)
+    except OSError as e:
+        print("FALHA ao abrir porta",a.port,":",e)
+        print("Não altere o firmware nem faça root. Envie este erro para definirmos a alternativa."); return
+    server.state=State(ip,a.port,a.tv_ip)
+    suffix=":"+str(a.port) if a.port!=80 else ""
+    print("\nINSTALADOR thIAguinho IPTV — mantenha esta tela aberta.")
+    print("Abra no navegador do celular: http://127.0.0.1"+suffix+"/setup")
+    print("IP para digitar na TV:",ip)
+    print("Celular e TV devem estar na mesma rede privada. Ctrl+C para desligar.")
+    try:
+        import subprocess
+        subprocess.run(["termux-open-url","http://127.0.0.1"+suffix+"/setup"],check=False)
+    except OSError: pass
+    try: server.serve_forever()
+    except KeyboardInterrupt: print("\nServidor encerrado. Conta temporária descartada.")
+    finally: server.server_close()
+
+if __name__=="__main__": main()

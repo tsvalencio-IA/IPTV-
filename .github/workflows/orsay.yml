@@ -1,0 +1,24 @@
+name: Build Orsay candidate
+on:
+  push:
+    branches: [orsay-native]
+    paths: ['orsay/**', '.github/workflows/orsay.yml']
+  workflow_dispatch:
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check orsay/widget/app.js
+      - run: python orsay/installer.py --self-test
+      - run: python orsay/installer.py --build dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thIAguinho-IPTV-Orsay
+          path: dist/thIAguinhoIPTV.zip

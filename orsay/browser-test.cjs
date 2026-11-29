@@ -1,0 +1,23 @@
+// Browser regression with synthetic data; no real credentials or supplier traffic.
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const path=require("node:path");
+const http=require("node:http");
+const {chromium}=require("playwright");
+const root=path.join(__dirname,"widget");
+const owner={server:"https://provider.invalid",user:"demo",pass:"fake",m3u:"",format:"ts",relay:"http://192.0.2.1/relay/fake"};
+const channels=Array.from({length:70},(_,i)=>({stream_id:i+1,name:"Canal "+String(i+1).padStart(2,"0"),category_id:String(i%12+1)}));
+const categories=Array.from({length:12},(_,i)=>({category_id:String(i+1),category_name:"Grupo "+String(i+1).padStart(2,"0")}));
+const server=http.createServer((req,res)=>{let name=req.url.split("?")[0].slice(1)||"index.html";if(name==="bootstrap.js"){res.setHeader("Content-Type","application/javascript");return res.end('var ORSAY_BOOT={relay:"http://192.0.2.1/relay/fake"};');}if(name.includes("$MANAGER_WIDGET")){res.statusCode=404;return res.end();}if(!["index.html","app.js","style.css"].includes(name)){res.statusCode=404;return res.end();}res.setHeader("Content-Type",name.endsWith(".js")?"application/javascript":name.endsWith(".css")?"text/css":"text/html");res.end(fs.readFileSync(path.join(root,name)));});
+(async()=>{await new Promise(r=>server.listen(0,"127.0.0.1",r));let browser;
+try{browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1280,height:720}});let phone=0,errors=[];page.on("pageerror",e=>errors.push(e.message));await page.route("http://192.0.2.1/**",r=>{phone++;return r.abort();});await page.route("https://provider.invalid/**",r=>r.abort());await page.addInitScript(({owner,channels,categories})=>{localStorage.setItem("thi.orsay.account",JSON.stringify(owner));for(const [k,v] of Object.entries({get_live_streams:channels,get_live_categories:categories})){localStorage.setItem("thi.orsay.cache."+k,JSON.stringify({owner,at:Date.now(),value:v}));}}, {owner,channels,categories});
+await page.goto("http://127.0.0.1:"+server.address().port);await page.waitForFunction(()=>document.activeElement.id==="live");
+const key=async(k)=>page.keyboard.press(k);const focused=()=>page.evaluate(()=>document.activeElement.id);await key("ArrowDown");assert.equal(await focused(),"series");await key("ArrowRight");assert.equal(await focused(),"fav");await key("ArrowUp");assert.equal(await focused(),"movies");await key("ArrowLeft");assert.equal(await focused(),"live");await key("Enter");await page.waitForSelector("#catalog",{state:"visible"});
+assert.equal(await page.locator("#items button").count(),8);assert.equal(await page.evaluate(()=>document.activeElement._row),0);
+for(let i=0;i<25;i++)await key("ArrowDown");assert.equal(await page.evaluate(()=>document.activeElement._row),25);assert.equal(await page.locator("#items button").count(),8);assert.ok(parseInt(await page.locator("#channelBar i").evaluate(el=>el.style.top))>0);
+await key("ArrowLeft");assert.equal(await page.evaluate(()=>typeof document.activeElement._rail),"number");for(let i=0;i<10;i++)await key("ArrowDown");assert.equal(await page.evaluate(()=>document.activeElement._rail),10);await key("Enter");assert.equal(await page.evaluate(()=>document.activeElement._row),0);
+await page.locator("#search").fill("Canal 11");await page.locator("#search").press("End");await page.waitForTimeout(250);assert.ok(await page.locator("#items button").count()<=8);
+await page.locator("#search").fill("");await page.locator("#search").press("End");await page.waitForTimeout(250);
+await page.locator("#items button").first().focus();await page.evaluate(()=>{const p=document.getElementById("nativePlayer");p.Play=function(){};p.Stop=function(){};p.SetDisplayArea=function(){};});await key("Enter");await page.waitForSelector("#playing",{state:"visible"});await page.evaluate(()=>window.ThiNativeEvents.time(1000));assert.equal(await page.locator("#playStatus").textContent(),"Reproduzindo");await key("Escape");await page.waitForSelector("#catalog",{state:"visible"});assert.equal(await page.evaluate(()=>typeof document.activeElement._row),"number");
+assert.equal(phone,0,"No phone requests in normal use with local catalog");assert.deepEqual(errors,[]);console.log("OK: directional remote, virtual list, category scroll, cached channels, player event, return focus and zero phone requests.");
+}finally{if(browser)await browser.close();server.close();}})().catch(e=>{console.error(e);process.exitCode=1;});

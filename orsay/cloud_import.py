@@ -4,19 +4,52 @@ import argparse, base64, getpass, hashlib, json, os, re, secrets, sys, time, htm
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request, urllib.parse, urllib.error
 from pathlib import Path
+import http.client, ssl, email.utils, random
+from datetime import datetime, timezone
 DB="https://thiaguinho-iptv-default-rtdb.firebaseio.com"
 ACTIONS=("get_live_streams","get_live_categories","get_vod_streams","get_vod_categories","get_series","get_series_categories")
 PAGE=300
 LIMIT=32*1024*1024
 def encode(v):
     return json.dumps(v,ensure_ascii=True,separators=(",",":")).encode()
+RETRY_LOCAL=threading.local()
+RETRY_STATUS={408,429,500,502,503,504}
+def transient(exc):
+    if isinstance(exc,urllib.error.HTTPError): return exc.code in RETRY_STATUS
+    reason=exc.reason if isinstance(exc,urllib.error.URLError) else exc
+    if isinstance(reason,ssl.SSLCertVerificationError): return False
+    return isinstance(exc,(urllib.error.URLError,OSError,http.client.HTTPException))
+def retry_after(exc):
+    if not isinstance(exc,urllib.error.HTTPError):return 0
+    value=exc.headers.get("Retry-After","") if exc.headers else ""
+    try:return max(0,int(value))
+    except (ValueError,TypeError):
+        try:return max(0,(email.utils.parsedate_to_datetime(value)-datetime.now(timezone.utc)).total_seconds())
+        except (ValueError,TypeError,OverflowError):return 0
+def retry_call(label,operation,sleep=time.sleep):
+    for attempt in range(7):
+        try:return operation()
+        except (urllib.error.URLError,OSError,http.client.HTTPException) as exc:
+            if not transient(exc) or attempt==6:raise
+            delay=max(min(60,2**(attempt+1))+random.uniform(0,0.5),retry_after(exc))
+            if delay>900:raise
+            code="HTTP "+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else type(exc).__name__
+            if isinstance(exc,urllib.error.HTTPError):exc.close()
+            msg=label+": "+code+" | reconectando em "+str(round(delay))+"s ("+str(attempt+1)+"/6)"
+            print(msg,flush=True)
+            report=getattr(RETRY_LOCAL,"report",None)
+            if report:report(msg)
+            sleep(delay)
 def http(url,body=None,method=None,timeout=40):
     req=urllib.request.Request(url,data=None if body is None else encode(body),method=method,headers={"Content-Type":"application/json","User-Agent":"thIAguinho-catalog/1.0"})
-    try:
+    label="Firebase Authentication" if url.startswith("https://identitytoolkit.googleapis.com/") else "Fornecedor"
+    def request():
         with urllib.request.urlopen(req,timeout=timeout) as r:
             raw=r.read(LIMIT+1)
             if len(raw)>LIMIT: raise RuntimeError("Resposta excede limite")
             return json.loads(raw)
+    try:
+        return retry_call(label,request)
     except urllib.error.HTTPError as e:
         if url.startswith("https://identitytoolkit.googleapis.com/"):
             code=""
@@ -26,8 +59,8 @@ def http(url,body=None,method=None,timeout=40):
             known={"INVALID_LOGIN_CREDENTIALS","INVALID_PASSWORD","EMAIL_NOT_FOUND","OPERATION_NOT_ALLOWED","API_KEY_INVALID","USER_DISABLED","TOO_MANY_ATTEMPTS_TRY_LATER","INVALID_EMAIL","MISSING_PASSWORD","PROJECT_NOT_FOUND"}
             raise RuntimeError("Firebase Authentication HTTP "+str(e.code)+(" - "+code if code in known else "")) from None
         raise RuntimeError("Fornecedor HTTP "+str(e.code)) from None
-    except (urllib.error.URLError,TimeoutError,ValueError) as e:
-        raise RuntimeError("Falha de rede ou JSON") from None
+    except (urllib.error.URLError,OSError,http.client.HTTPException,ValueError) as e:
+        raise RuntimeError(label+": "+type(e).__name__+" apos tentativas de conexao") from None
 def ident(v):
     s=str(v)
     return s if re.fullmatch(r"[0-9]{1,20}",s) else None
@@ -97,21 +130,25 @@ class Auth:
             # Secure Token endpoint accepts form-encoded grant.
             u="https://securetoken.googleapis.com/v1/token?key="+urllib.parse.quote(self.key,safe="")
             data=urllib.parse.urlencode({"grant_type":"refresh_token","refresh_token":self.refresh}).encode()
-            try:
-                with urllib.request.urlopen(urllib.request.Request(u,data=data,headers={"Content-Type":"application/x-www-form-urlencoded"}),timeout=40) as r: v=json.load(r)
+            def renew():
+                with urllib.request.urlopen(urllib.request.Request(u,data=data,headers={"Content-Type":"application/x-www-form-urlencoded"}),timeout=40) as r:return json.load(r)
+            try:v=retry_call("Renovacao Firebase",renew)
             except Exception: raise RuntimeError("Falha ao renovar autenticacao Firebase") from None
             self.token=v["id_token"]; self.refresh=v["refresh_token"]; self.until=time.monotonic()+int(v.get("expires_in",3600))-120
         return self.token
 def publish(auth,path,value,method="PUT"):
     # Firebase print=silent returns HTTP 204, so handle empty body explicitly.
-    u=DB+"/"+path+".json?print=silent&auth="+urllib.parse.quote(auth.get(),safe="")
-    req=urllib.request.Request(u,data=encode(value),method=method,headers={"Content-Type":"application/json"})
-    try:
+    payload=encode(value)
+    def write_batch():
+        u=DB+"/"+path+".json?print=silent&auth="+urllib.parse.quote(auth.get(),safe="")
+        req=urllib.request.Request(u,data=payload,method=method,headers={"Content-Type":"application/json"})
         with urllib.request.urlopen(req,timeout=60) as r:
             if r.status not in (200,204): raise RuntimeError("Firebase HTTP "+str(r.status))
+    try:retry_call("Gravacao Firebase",write_batch)
     except urllib.error.HTTPError as e: raise RuntimeError("Firebase HTTP "+str(e.code)) from None
-    except urllib.error.URLError: raise RuntimeError("Firebase sem resposta") from None
+    except (urllib.error.URLError,OSError,http.client.HTTPException) as e:raise RuntimeError("Gravacao Firebase: "+type(e).__name__+" apos tentativas") from None
 def run(args,fields=None,report=None):
+    RETRY_LOCAL.report=report
     def progress(message):
         print(message,flush=True)
         if report: report(message)
@@ -142,7 +179,7 @@ def run(args,fields=None,report=None):
         os.replace(tmp,checkpoint)
     if state:
         generation=state["generation"];root="catalog/versions/"+generation
-        progress("Retomando importacao anterior.")
+        progress("Retomando importacao anterior: "+str(len(state["seriesDone"]))+" series e "+str(len(state["epgDone"]))+" guias confirmados.")
     else:
         state={"fingerprint":fingerprint,"generation":generation,"epg":args.epg,"seriesDone":[],"epgDone":[]}
         store()
@@ -193,7 +230,18 @@ def self_test():
     assert title("https://private/secret",("secret",))==""
     assert clean("get_series_info",{"episodes":{}},())=={"empty":True}
     assert clean("get_short_epg",{"epg_listings":[]},())=={"empty":True}
-    print("OK: metadados permitidos, exclusao de URLs e credenciais, episodios e guia.")
+    attempts=[]
+    delays=[]
+    def dropped():
+        attempts.append(1)
+        if len(attempts)<3:raise ConnectionResetError("simulado")
+        return "ok"
+    assert retry_call("Teste simulado",dropped,delays.append)=="ok"
+    assert len(attempts)==3 and len(delays)==2
+    assert transient(urllib.error.HTTPError("https://example.invalid",503,"",{},None))
+    assert not transient(urllib.error.HTTPError("https://example.invalid",403,"",{},None))
+    assert not transient(urllib.error.URLError(ssl.SSLCertVerificationError("simulado")))
+    print("OK: metadados, episodios, guia e recuperacao de conexao simulada.")
 
 def web_mode(port=8765):
     # Local-only: never expose the credentials page to the Wi-Fi network.

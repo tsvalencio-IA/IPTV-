@@ -272,7 +272,19 @@ refresh();setInterval(refresh,1500);
             threading.Thread(target=worker,args=(fields,f.get("epg",[""])[0]=="on"),daemon=True).start()
             self.json(200,{"ok":True})
     with ThreadingHTTPServer(("127.0.0.1",port),Handler) as server:
-        print("ABRA NO NAVEGADOR DO CELULAR: "+origin,flush=True)
+        print("Importador ativo: "+origin,flush=True)
+        def open_browser():
+            import shutil, subprocess
+            command=shutil.which("termux-open-url")
+            if not command:
+                print("Abra no navegador: "+origin,flush=True)
+                return
+            try:
+                result=subprocess.run([command,origin],timeout=15,check=False)
+                if result.returncode: print("Abra no navegador: "+origin,flush=True)
+            except (OSError,subprocess.TimeoutExpired):
+                print("Abra no navegador: "+origin,flush=True)
+        threading.Thread(target=open_browser,daemon=True).start()
         server.serve_forever()
 
 if __name__=="__main__":

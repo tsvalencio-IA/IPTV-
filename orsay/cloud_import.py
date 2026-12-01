@@ -4,7 +4,8 @@ import argparse, base64, getpass, hashlib, json, os, re, secrets, sys, time, htm
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request, urllib.parse, urllib.error
 from pathlib import Path
-import http.client, ssl, email.utils, random
+import ssl, email.utils, random
+from http.client import HTTPException
 from datetime import datetime, timezone
 DB="https://thiaguinho-iptv-default-rtdb.firebaseio.com"
 ACTIONS=("get_live_streams","get_live_categories","get_vod_streams","get_vod_categories","get_series","get_series_categories")
@@ -18,7 +19,7 @@ def transient(exc):
     if isinstance(exc,urllib.error.HTTPError): return exc.code in RETRY_STATUS
     reason=exc.reason if isinstance(exc,urllib.error.URLError) else exc
     if isinstance(reason,ssl.SSLCertVerificationError): return False
-    return isinstance(exc,(urllib.error.URLError,OSError,http.client.HTTPException))
+    return isinstance(exc,(urllib.error.URLError,OSError,HTTPException))
 def retry_after(exc):
     if not isinstance(exc,urllib.error.HTTPError):return 0
     value=exc.headers.get("Retry-After","") if exc.headers else ""
@@ -29,7 +30,7 @@ def retry_after(exc):
 def retry_call(label,operation,sleep=time.sleep):
     for attempt in range(7):
         try:return operation()
-        except (urllib.error.URLError,OSError,http.client.HTTPException) as exc:
+        except (urllib.error.URLError,OSError,HTTPException) as exc:
             if not transient(exc) or attempt==6:raise
             delay=max(min(60,2**(attempt+1))+random.uniform(0,0.5),retry_after(exc))
             if delay>900:raise
@@ -59,7 +60,7 @@ def http(url,body=None,method=None,timeout=40):
             known={"INVALID_LOGIN_CREDENTIALS","INVALID_PASSWORD","EMAIL_NOT_FOUND","OPERATION_NOT_ALLOWED","API_KEY_INVALID","USER_DISABLED","TOO_MANY_ATTEMPTS_TRY_LATER","INVALID_EMAIL","MISSING_PASSWORD","PROJECT_NOT_FOUND"}
             raise RuntimeError("Firebase Authentication HTTP "+str(e.code)+(" - "+code if code in known else "")) from None
         raise RuntimeError("Fornecedor HTTP "+str(e.code)) from None
-    except (urllib.error.URLError,OSError,http.client.HTTPException,ValueError) as e:
+    except (urllib.error.URLError,OSError,HTTPException,ValueError) as e:
         raise RuntimeError(label+": "+type(e).__name__+" apos tentativas de conexao") from None
 def ident(v):
     s=str(v)
@@ -146,7 +147,7 @@ def publish(auth,path,value,method="PUT"):
             if r.status not in (200,204): raise RuntimeError("Firebase HTTP "+str(r.status))
     try:retry_call("Gravacao Firebase",write_batch)
     except urllib.error.HTTPError as e: raise RuntimeError("Firebase HTTP "+str(e.code)) from None
-    except (urllib.error.URLError,OSError,http.client.HTTPException) as e:raise RuntimeError("Gravacao Firebase: "+type(e).__name__+" apos tentativas") from None
+    except (urllib.error.URLError,OSError,HTTPException) as e:raise RuntimeError("Gravacao Firebase: "+type(e).__name__+" apos tentativas") from None
 def run(args,fields=None,report=None):
     RETRY_LOCAL.report=report
     def progress(message):

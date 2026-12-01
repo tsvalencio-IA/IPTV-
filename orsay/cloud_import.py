@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """User-run import of authorized Xtream metadata to dedicated RTDB. No media or account secrets are uploaded."""
-import argparse, base64, getpass, hashlib, json, os, re, secrets, sys, time
+import argparse, base64, getpass, hashlib, json, os, re, secrets, sys, time, html, threading, collections
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 DB="https://thiaguinho-iptv-default-rtdb.firebaseio.com"
@@ -17,7 +18,14 @@ def http(url,body=None,method=None,timeout=40):
             if len(raw)>LIMIT: raise RuntimeError("Resposta excede limite")
             return json.loads(raw)
     except urllib.error.HTTPError as e:
-        raise RuntimeError("HTTP "+str(e.code)) from None
+        if url.startswith("https://identitytoolkit.googleapis.com/"):
+            code=""
+            try:
+                code=str(json.loads(e.read(16384))["error"]["message"]).split(" : ")[0]
+            except Exception: pass
+            known={"INVALID_LOGIN_CREDENTIALS","INVALID_PASSWORD","EMAIL_NOT_FOUND","OPERATION_NOT_ALLOWED","API_KEY_INVALID","USER_DISABLED","TOO_MANY_ATTEMPTS_TRY_LATER","INVALID_EMAIL","MISSING_PASSWORD","PROJECT_NOT_FOUND"}
+            raise RuntimeError("Firebase Authentication HTTP "+str(e.code)+(" - "+code if code in known else "")) from None
+        raise RuntimeError("Fornecedor HTTP "+str(e.code)) from None
     except (urllib.error.URLError,TimeoutError,ValueError) as e:
         raise RuntimeError("Falha de rede ou JSON") from None
 def ident(v):
@@ -76,11 +84,13 @@ def clean(action,value,private):
     if value and not out: raise RuntimeError("Nenhum registro valido")
     return out
 class Auth:
-    def __init__(self):
-        self.key=input("Firebase Web API Key: ").strip()
-        email=input("E-mail do usuario importador Firebase: ").strip()
-        password=getpass.getpass("Senha Firebase (nao e a senha IPTV): ")
+    def __init__(self,fields=None):
+        self.key=fields["key"].strip() if fields else input("Firebase Web API Key: ").strip()
+        email=fields["email"].strip() if fields else input("E-mail do usuario importador Firebase: ").strip()
+        password=fields["firebase_password"] if fields else getpass.getpass("Senha Firebase (nao e a senha IPTV): ")
         result=http("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+urllib.parse.quote(self.key,safe=""),{"email":email,"password":password,"returnSecureToken":True},"POST")
+        expected=os.environ.get("THI_UID","")
+        if expected and result.get("localId")!=expected: raise RuntimeError("Firebase: UID diferente do importador autorizado")
         self.token=result["idToken"]; self.refresh=result["refreshToken"]; self.until=time.monotonic()+int(result.get("expiresIn",3600))-120
     def get(self):
         if time.monotonic()>=self.until:
@@ -101,14 +111,20 @@ def publish(auth,path,value,method="PUT"):
             if r.status not in (200,204): raise RuntimeError("Firebase HTTP "+str(r.status))
     except urllib.error.HTTPError as e: raise RuntimeError("Firebase HTTP "+str(e.code)) from None
     except urllib.error.URLError: raise RuntimeError("Firebase sem resposta") from None
-def run(args):
-    server=input("Servidor Xtream (https://...): ").strip().rstrip("/")
+def run(args,fields=None,report=None):
+    def progress(message):
+        print(message,flush=True)
+        if report: report(message)
+    server=(fields["server"] if fields else input("Servidor Xtream (https://...): ")).strip().rstrip("/")
     u=urllib.parse.urlsplit(server)
     if u.scheme!="https" or not u.hostname or u.username or u.password or u.query or u.fragment: raise RuntimeError("Use o endereco HTTPS autorizado do fornecedor")
-    user=input("Usuario IPTV: ").strip(); password=getpass.getpass("Senha IPTV: ")
+    user=fields["user"].strip() if fields else input("Usuario IPTV: ").strip()
+    password=fields["iptv_password"] if fields else getpass.getpass("Senha IPTV: ")
     if not user or not password: raise RuntimeError("Conta incompleta")
     private=(user,password)
-    auth=Auth()
+    progress("Validando autenticacao Firebase...")
+    auth=Auth(fields)
+    progress("Firebase Authentication: OK. Consultando fornecedor...")
     generation="g"+secrets.token_hex(10)
     root="catalog/versions/"+generation
     fingerprint=hashlib.sha256((server+"\0"+user).encode()).hexdigest()
@@ -126,7 +142,7 @@ def run(args):
         os.replace(tmp,checkpoint)
     if state:
         generation=state["generation"];root="catalog/versions/"+generation
-        print("Retomando importacao anterior.",flush=True)
+        progress("Retomando importacao anterior.")
     else:
         state={"fingerprint":fingerprint,"generation":generation,"epg":args.epg,"seriesDone":[],"epgDone":[]}
         store()
@@ -143,7 +159,7 @@ def run(args):
         pages=(len(rows)+PAGE-1)//PAGE
         for i in range(pages): publish(auth,root+"/"+action+"/p"+str(i).zfill(6),{"rows":rows[i*PAGE:(i+1)*PAGE]})
         manifest["catalogs"][action]={"count":len(rows),"pages":pages}
-        print(action+": "+str(len(rows))+" registros",flush=True)
+        progress(action+": "+str(len(rows))+" registros")
     def details(action,ids,key,param):
         done=set(state[key]); ids=list(dict.fromkeys(ids)); batch={}
         def flush():
@@ -152,7 +168,7 @@ def run(args):
             for k in batch:
                 rid=k[1:];state[key].append(rid);done.add(rid)
             store();batch.clear()
-            print(action+": "+str(len(set(ids)&done))+"/"+str(len(ids))+" gravados",flush=True)
+            progress(action+": "+str(len(set(ids)&done))+"/"+str(len(ids))+" gravados")
         for i,rid in enumerate(ids,1):
             if rid in done: continue
             try:
@@ -169,7 +185,7 @@ def run(args):
     manifest["updated"]=int(time.time()*1000)
     publish(auth,"catalog/current",manifest)
     checkpoint.unlink(missing_ok=True)
-    print("PUBLICADO: "+str(manifest["seriesReady"])+" series; "+str(manifest["epgReady"])+" canais com guia. A TV pode atualizar sem Termux.",flush=True)
+    progress("PUBLICADO: "+str(manifest["seriesReady"])+" series; "+str(manifest["epgReady"])+" canais com guia. A TV pode atualizar sem Termux.")
 def self_test():
     r=clean("get_vod_streams",[{"stream_id":1,"name":"Teste","category_id":2,"container_extension":"mkv","direct_source":"https://private/secret","password":"secret"}],("secret","user123"))
     assert r==[{"stream_id":"1","name":"Teste","category_id":"2","container_extension":"mkv"}]
@@ -178,11 +194,94 @@ def self_test():
     assert clean("get_series_info",{"episodes":{}},())=={"empty":True}
     assert clean("get_short_epg",{"epg_listings":[]},())=={"empty":True}
     print("OK: metadados permitidos, exclusao de URLs e credenciais, episodios e guia.")
+
+def web_mode(port=8765):
+    # Local-only: never expose the credentials page to the Wi-Fi network.
+    host="127.0.0.1:"+str(port)
+    origin="http://"+host
+    csrf=secrets.token_urlsafe(32)
+    lock=threading.Lock()
+    state={"running":False,"result":"Pronto para iniciar","logs":collections.deque(maxlen=80)}
+    defaults={k:os.environ.get("THI_"+k.upper(),"") for k in ("server","user","key","email")}
+    names=("server","user","iptv_password","key","email","firebase_password")
+    def report(msg):
+        with lock: state["logs"].append(msg)
+    def worker(fields,epg):
+        try:
+            run(argparse.Namespace(epg=epg),fields,report)
+            result="Importacao concluida e publicada."
+        except Exception as e:
+            result="Importacao interrompida: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__)
+            print(result,flush=True)
+        finally:
+            fields.clear()
+            with lock:
+                state["result"]=result
+                state["running"]=False
+    def render():
+        esc=lambda s:html.escape(s,quote=True)
+        parts=[]
+        for key,label,typ in (("server","Servidor Xtream (HTTPS)","url"),("user","Usuario IPTV","text"),("iptv_password","Senha IPTV","password"),("key","Chave Web API Firebase","text"),("email","E-mail Firebase Authentication","email"),("firebase_password","Senha Firebase (nao e a senha IPTV)","password")):
+            parts.append('<label for="'+key+'">'+label+'</label><input id="'+key+'" name="'+key+'" type="'+typ+'" value="'+esc(defaults.get(key,""))+'" required autocomplete="off" autocapitalize="none" spellcheck="false">')
+            if typ=="password":parts.append('<button type="button" class="small" onclick="toggle(\''+key+'\')">Mostrar / ocultar senha</button>')
+        return """<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>thIAguinho IPTV | Firebase</title><style>*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5eaf2;font:16px system-ui,Arial}main{max-width:580px;margin:auto;padding:20px}h1{color:#74dfae;font-size:26px}h2{font-size:20px}section{background:#192637;border:1px solid #35465a;padding:18px;border-radius:14px;margin:14px 0}label{display:block;margin-top:12px;font-weight:600}input:not([type=checkbox]),button{width:100%;padding:13px;font:16px Arial;border-radius:8px;border:1px solid #536479;margin:6px 0}input{background:#f8fafc;color:#111827}button{background:#74dfae;color:#12251e;font-weight:bold}button.small{background:#26394e;color:#fff;padding:8px;font-size:14px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5}#result{font-weight:bold;color:#a5edc9;overflow-wrap:anywhere}.hint{color:#b3c2d2;font-size:14px}progress{width:100%;height:12px}</style><main><h1>thIAguinho IPTV</h1><p>Importador Firebase 0.109 | Somente neste celular</p><section><h2>Conta e importacao</h2><form id="form" method="post" action="/start" autocomplete="off"><input type="hidden" name="csrf" value=\""""+esc(csrf)+"""\">"""+''.join(parts)+"""<label><input type="checkbox" name="epg" checked> Importar tambem a programacao dos canais (EPG)</label><button id="start" type="submit">Salvar e iniciar importacao</button></form><p class="hint">Senhas somente em memoria durante a sessao. Nenhum video sera baixado. Nao precisa ligar a TV.</p></section><section><h2>Progresso</h2><div id="result">Consultando...</div><progress id="bar" hidden></progress><pre id="logs"></pre><p class="hint">Mantenha o Termux ativo. Se interromper, execute novamente com a mesma conta e opcao de EPG para retomar.</p></section></main><script>
+function toggle(id){var f=document.getElementById(id);f.type=f.type==='password'?'text':'password';}
+async function refresh(){try{var r=await fetch('/status',{cache:'no-store'}),s=await r.json();document.getElementById('result').textContent=s.result;document.getElementById('logs').textContent=s.logs.join('\\n');document.getElementById('start').disabled=s.running;document.getElementById('bar').hidden=!s.running;}catch(e){document.getElementById('result').textContent='Termux sem resposta. Confira se esta aberto.';}}
+document.getElementById('form').addEventListener('submit',async function(e){e.preventDefault();var f=this,b=document.getElementById('start');b.disabled=true;try{var data=new URLSearchParams(new FormData(f));var r=await fetch('/start',{method:'POST',body:data});var s=await r.json();if(!r.ok){document.getElementById('result').textContent=s.error;b.disabled=false;return;}for(var k of ['iptv_password','firebase_password']){var el=document.getElementById(k);el.value='';el.type='password';}await refresh();}catch(ex){b.disabled=false;document.getElementById('result').textContent='Falha ao enviar ao Termux.';}});
+refresh();setInterval(refresh,1500);
+</script></html>"""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def reply(self,code,body,mime):
+            self.send_response(code)
+            self.send_header("Content-Type",mime)
+            self.send_header("Content-Length",str(len(body)))
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Referrer-Policy","no-referrer")
+            self.send_header("X-Frame-Options","DENY")
+            self.send_header("X-Content-Type-Options","nosniff")
+            self.end_headers()
+            try:self.wfile.write(body)
+            except (BrokenPipeError,ConnectionResetError):pass
+        def json(self,code,value):
+            self.reply(code,encode(value),"application/json; charset=utf-8")
+        def allowed(self):
+            return self.client_address[0]=="127.0.0.1" and self.headers.get("Host")==host
+        def do_GET(self):
+            if not self.allowed():return self.json(403,{"error":"Somente acesso local"})
+            if self.path=="/":
+                return self.reply(200,render().encode(),"text/html; charset=utf-8")
+            if self.path=="/status":
+                with lock:s={"running":state["running"],"result":state["result"],"logs":list(state["logs"])}
+                return self.json(200,s)
+            self.json(404,{"error":"Nao encontrado"})
+        def do_POST(self):
+            if not self.allowed() or self.headers.get("Origin")!=origin or self.path!="/start":return self.json(403,{"error":"Origem nao autorizada"})
+            if self.headers.get("Content-Type","").split(";")[0]!="application/x-www-form-urlencoded":return self.json(415,{"error":"Formulario invalido"})
+            try:
+                n=int(self.headers.get("Content-Length","0"))
+                if not 0<n<=16384:raise ValueError()
+                f=urllib.parse.parse_qs(self.rfile.read(n).decode(),keep_blank_values=True,max_num_fields=15)
+                if not secrets.compare_digest(f.get("csrf",[""])[0],csrf):return self.json(403,{"error":"Sessao expirada; recarregue a pagina"})
+                fields={k:f[k][0] for k in names}
+                if not all(fields.values()) or any(len(v)>4096 for v in fields.values()):raise ValueError()
+            except (ValueError,KeyError,UnicodeError):return self.json(400,{"error":"Preencha todos os campos corretamente"})
+            with lock:
+                if state["running"]:return self.json(409,{"error":"Importacao ja em andamento"})
+                state["running"]=True;state["result"]="Importando...";state["logs"].clear()
+            threading.Thread(target=worker,args=(fields,f.get("epg",[""])[0]=="on"),daemon=True).start()
+            self.json(200,{"ok":True})
+    with ThreadingHTTPServer(("127.0.0.1",port),Handler) as server:
+        print("ABRA NO NAVEGADOR DO CELULAR: "+origin,flush=True)
+        server.serve_forever()
+
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("--self-test",action="store_true");p.add_argument("--epg",action="store_true",help="Importar tambem guia curto por canal (opcional)")
+    p.add_argument("--web",action="store_true",help="Abrir formulario local no navegador");p.add_argument("--port",type=int,default=8765)
     args=p.parse_args()
     try:
         if args.self_test:self_test()
+        elif args.web:web_mode(args.port)
         else:run(args)
     except KeyboardInterrupt: print("\nInterrompido; progresso local preservado.",file=sys.stderr);sys.exit(1)
     except Exception as e: print("Importacao interrompida: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__)+". Catalogo publicado anterior preservado.",file=sys.stderr);sys.exit(1)

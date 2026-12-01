@@ -1,0 +1,13 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "health": {
+      ".read": true
+    },
+    "catalog": {
+      ".read": true,
+      ".write": "auth != null && auth.uid === 'SUBSTITUIR_PELO_UID_DO_IMPORTADOR'"
+    }
+  }
+}

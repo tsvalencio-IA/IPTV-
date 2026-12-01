@@ -1,7 +1,7 @@
 name: Build Orsay candidate
 on:
   push:
-    branches: [orsay-native]
+    branches: [orsay-native, orsay-cloud]
     paths: ['orsay/**', '.github/workflows/orsay.yml']
   workflow_dispatch:
 jobs:
@@ -17,11 +17,13 @@ jobs:
           node-version: '22'
       - run: node --check orsay/widget/app.js
       - run: python orsay/installer.py --self-test
+      - run: python orsay/cloud_import.py --self-test
       - name: Browser regression (synthetic data)
         run: |
           npm install --prefix "$RUNNER_TEMP/orsay-browser" --no-save playwright@1.51.1
           "$RUNNER_TEMP/orsay-browser/node_modules/.bin/playwright" install chromium
           NODE_PATH="$RUNNER_TEMP/orsay-browser/node_modules" node orsay/browser-test.cjs
+          NODE_PATH="$RUNNER_TEMP/orsay-browser/node_modules" node orsay/cloud-test.cjs
       - run: python orsay/installer.py --build dist
       - uses: actions/upload-artifact@v4
         with:

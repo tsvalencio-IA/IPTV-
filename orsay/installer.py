@@ -5,6 +5,7 @@ import html
 import io
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -94,16 +95,19 @@ def account_from(form):
         raise ValueError()
     return c
 
-def page(ip, token, port, message=""):
+def page(ip, token, port, message="", defaults=None):
+    defaults=defaults or {}
+    server_value=html.escape(defaults.get("server",""),quote=True)
+    user_value=html.escape(defaults.get("user",""),quote=True)
     url="http://"+ip+(":"+str(port) if port!=80 else "")
     return ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Instalador thIAguinho IPTV</title><style>body{margin:0;background:#111827;color:#edf2f7;font:17px Arial}main{max-width:520px;margin:auto;padding:22px}h1{color:#71e1a7;font-size:26px}label{display:block;margin-top:12px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:17px Arial;margin-top:5px;border-radius:7px;border:1px solid #65758a}button{background:#71e1a7;font-weight:bold}strong{color:#71e1a7}p{line-height:1.45}</style><main>
-<h1>thIAguinho IPTV • Samsung Orsay 0.109</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>Para atualizar apenas o aplicativo nao preencha a conta. A importacao Firebase e executada separadamente no Termux; este formulario apenas transfere a conta para a TV.</p><p>1. Cadastre sua conta abaixo. 2. Na TV, digite o IP acima e sincronize aplicativos. 3. Abra thIAguinho IPTV e receba a conta. Use apenas uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
+<h1>thIAguinho IPTV • Samsung Orsay 0.109</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>Instalador revisado: servidor e usuario preenchidos quando informados no comando. Digite somente a senha IPTV para transferir a conta, se necessario. O catalogo Firebase ja publicado nao sera importado novamente.</p><p>1. Salve a conta, se precisar transferi-la. 2. Sincronize pelo IP acima na TV. 3. Abra o aplicativo e use Receber conta do celular somente se necessario. Use uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
 <form method="POST" action="/setup"><input type="hidden" name="csrf" value=\""""+html.escape(token)+"""\">
-<label>Servidor Xtream</label><input name="server" type="url" placeholder="https://servidor.exemplo" autocomplete="off">
-<label>Usuário</label><input name="user" autocomplete="off"><label>Senha</label><input name="pass" type="password" autocomplete="off">
+<label>Servidor Xtream</label><input name="server" type="url" value=\""""+server_value+"""\" placeholder="https://servidor.exemplo" autocomplete="off">
+<label>Usuário</label><input name="user" value=\""""+user_value+"""\" autocomplete="off" autocapitalize="none" spellcheck="false"><label>Senha IPTV</label><input id="iptvPass" name="pass" type="password" autocomplete="off"><button type="button" onclick="var p=document.getElementById('iptvPass');p.type=p.type==='password'?'text':'password'">Mostrar / ocultar senha</button>
 <label>OU endereço M3U</label><input name="m3u" type="url" autocomplete="off">
-<label>Formato ao vivo</label><select name="format"><option value="ts">MPEG-TS</option><option value="m3u8">HLS</option></select><button>Salvar conta temporariamente</button></form>
+<label>Formato ao vivo</label><select name="format"><option value="ts">MPEG-TS</option><option value="m3u8">HLS</option></select><button type="submit">Salvar conta temporariamente</button></form>
 <p>A conta fica apenas na memória deste instalador. A transferência para a TV usa HTTP local (sem criptografia). A TV tenta salvar a conta localmente. Não feche o Termux antes de abrir e testar o aplicativo.</p>
 <p>Se a lista não carregar diretamente, o celular pode auxiliar nas consultas enquanto este servidor estiver aberto. A reprodução continua direta na TV.</p>
 <p>Servidor: """+html.escape(url)+"""</p></main></html>""").encode()
@@ -111,7 +115,7 @@ def page(ip, token, port, message=""):
 class State:
     def __init__(self,ip,port,tv_ip=None,fresh=False):
         self.ip=ip; self.port=port; self.tv_ip=tv_ip; self.lock=threading.Lock()
-        self.token=secrets.token_urlsafe(32); self.csrf=secrets.token_urlsafe(32); self.account=None; self.paired=False; self.last=""
+        self.defaults={}; self.token=secrets.token_urlsafe(32); self.csrf=secrets.token_urlsafe(32); self.account=None; self.paired=False; self.last=""
         origin="http://"+ip+(":"+str(port) if port!=80 else "")
         self.zip=build({"pair":origin+"/pair/"+self.token,"relay":origin+"/relay/"+self.token})
         self.xml=manifest(ip,len(self.zip),port,fresh)
@@ -155,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
         u=urllib.parse.urlsplit(self.path); path=u.path; peer=self.client_address[0]
         if path in ("/","/setup"):
             if not self.private(): return self.reply(403,b"Use o navegador do proprio celular.")
-            return self.reply(200,page(st.ip,st.csrf,st.port,("Conta salva no celular; "+("TV recebeu a conta." if st.paired else "aguardando TV.") if st.account else "Nenhuma conta salva ainda.")+(" | "+st.last if st.last else "")),"text/html; charset=utf-8")
+            return self.reply(200,page(st.ip,st.csrf,st.port,("Conta salva no celular; "+("TV recebeu a conta." if st.paired else "aguardando TV.") if st.account else "Pronto para instalar. A conta do celular ainda nao foi enviada.")+(" | "+st.last if st.last else ""),st.defaults),"text/html; charset=utf-8")
         if path=="/widgetlist.xml":
             sent=self.reply(200,st.xml,"text/xml; charset=utf-8")
             if peer!="127.0.0.1": print("Manifesto: "+("enviado" if sent else "transferencia interrompida"),flush=True)
@@ -228,10 +232,10 @@ class Handler(BaseHTTPRequestHandler):
             form=urllib.parse.parse_qs(self.rfile.read(size).decode("utf-8"),keep_blank_values=True)
             if not secrets.compare_digest(form.get("csrf",[""])[0],st.csrf): return self.reply(403,b"Token invalido")
             c=account_from(form)
-        except (ValueError,UnicodeError): return self.reply(400,page(st.ip,st.csrf,st.port,"Dados inválidos. Confira os campos."),"text/html; charset=utf-8")
+        except (ValueError,UnicodeError): return self.reply(400,page(st.ip,st.csrf,st.port,"Dados inválidos. Confira os campos.",st.defaults),"text/html; charset=utf-8")
         with st.lock:
-            st.account=c; st.paired=False; st.last=""
-        return self.reply(200,page(st.ip,st.csrf,st.port,"Conta pronta. Sincronize e abra o aplicativo na TV."),"text/html; charset=utf-8")
+            st.account=c; st.paired=False; st.last=""; st.defaults={"server":c["server"],"user":c["user"]}
+        return self.reply(200,page(st.ip,st.csrf,st.port,"Conta pronta. Sincronize e abra o aplicativo na TV.",st.defaults),"text/html; charset=utf-8")
 
 def compact_payload(action,body):
     """Reduce metadata before crossing the legacy TV network connection."""
@@ -286,10 +290,19 @@ def self_test():
     worker=threading.Thread(target=server.serve_forever,daemon=True); worker.start()
     origin="http://127.0.0.1:"+str(server.server_port)
     try:
+        st.defaults={"server":"https://example.invalid","user":"demo&test"}
+        form_page=urllib.request.urlopen(origin+"/setup").read().decode()
+        assert 'name="server" type="url" value="https://example.invalid"' in form_page
+        assert 'name="user" value="demo&amp;test"' in form_page
+        assert 'name="pass" type="password" autocomplete="off"' in form_page
+        assert "Mostrar / ocultar senha" in form_page
         assert urllib.request.urlopen(origin+"/widgetlist.xml").read()==st.xml
         assert urllib.request.urlopen(origin+"/"+APP).read()==st.zip
         form=urllib.parse.urlencode({"csrf":st.csrf,"server":"https://example.com","user":"fake","pass":"fake"}).encode()
         assert b"Conta pronta" in urllib.request.urlopen(origin+"/setup",data=form).read()
+        saved_page=urllib.request.urlopen(origin+"/setup").read().decode()
+        assert 'name="user" value="fake"' in saved_page
+        assert 'name="pass" type="password" autocomplete="off"' in saved_page
         assert json.loads(urllib.request.urlopen(origin+"/pair/"+st.token).read())["user"]=="fake"
         try:
             urllib.request.urlopen(origin+"/pair/"+st.token)
@@ -324,16 +337,21 @@ def main():
         print("FALHA ao abrir porta",a.port,":",e)
         print("Não altere o firmware nem faça root. Envie este erro para definirmos a alternativa."); return
     server.state=State(ip,a.port,a.tv_ip,a.fresh)
+    server.state.defaults={"server":os.environ.get("THI_SERVER",""),"user":os.environ.get("THI_USER","")}
     suffix=":"+str(a.port) if a.port!=80 else ""
     print("\nINSTALADOR thIAguinho IPTV — mantenha esta tela aberta.")
     print("Abra no navegador do celular: http://127.0.0.1"+suffix+"/setup")
     print("Versao do pacote:",VERSION)
     print("IP para digitar na TV:",ip)
     print("Celular e TV devem estar na mesma rede privada. Ctrl+C para desligar.")
-    try:
+    def open_browser():
         import subprocess
-        subprocess.run(["termux-open-url","http://127.0.0.1"+suffix+"/setup"],check=False)
-    except OSError: pass
+        try:
+            result=subprocess.run(["termux-open-url","http://127.0.0.1"+suffix+"/setup"],check=False,timeout=15)
+            if result.returncode: print("Abra no navegador: http://127.0.0.1"+suffix+"/setup",flush=True)
+        except (OSError,subprocess.TimeoutExpired):
+            print("Abra no navegador: http://127.0.0.1"+suffix+"/setup",flush=True)
+    threading.Thread(target=open_browser,daemon=True).start()
     try: server.serve_forever()
     except KeyboardInterrupt: print("\nServidor encerrado. Conta temporária descartada.")
     finally: server.server_close()

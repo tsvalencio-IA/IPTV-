@@ -92,8 +92,6 @@ class Auth:
             except Exception: raise RuntimeError("Falha ao renovar autenticacao Firebase") from None
             self.token=v["id_token"]; self.refresh=v["refresh_token"]; self.until=time.monotonic()+int(v.get("expires_in",3600))-120
         return self.token
-    def write(self,path,value,method="PUT"):
-        return http(DB+"/"+path+".json?print=silent&auth="+urllib.parse.quote(self.get(),safe=""),value,method)
 def publish(auth,path,value,method="PUT"):
     # Firebase print=silent returns HTTP 204, so handle empty body explicitly.
     u=DB+"/"+path+".json?print=silent&auth="+urllib.parse.quote(auth.get(),safe="")
@@ -147,14 +145,24 @@ def run(args):
         manifest["catalogs"][action]={"count":len(rows),"pages":pages}
         print(action+": "+str(len(rows))+" registros",flush=True)
     def details(action,ids,key,param):
-        done=set(state[key]); ids=list(dict.fromkeys(ids)); n=0
+        done=set(state[key]); ids=list(dict.fromkeys(ids)); batch={}
+        def flush():
+            if not batch: return
+            publish(auth,root+"/"+action,batch,"PATCH")
+            for k in batch:
+                rid=k[1:];state[key].append(rid);done.add(rid)
+            store();batch.clear()
+            print(action+": "+str(len(set(ids)&done))+"/"+str(len(ids))+" gravados",flush=True)
         for i,rid in enumerate(ids,1):
             if rid in done: continue
-            value=provider(action,**{param:rid,**({"limit":12} if action=="get_short_epg" else {})})
-            publish(auth,root+"/"+action+"/i"+rid,value)
-            state[key].append(rid);done.add(rid);store();n+=1
-            print(action+": "+str(i)+"/"+str(len(ids)),flush=True)
+            try:
+                value=provider(action,**{param:rid,**({"limit":12} if action=="get_short_epg" else {})})
+            except Exception:
+                flush();raise
+            batch["i"+rid]=value
+            if len(batch)>=20 or len(encode(batch))>=4*1024*1024: flush()
             time.sleep(0.25)
+        flush()
         return len(set(ids)&done)
     manifest["seriesReady"]=details("get_series_info",[r["series_id"] for r in catalogs["get_series"]],"seriesDone","series_id")
     if args.epg: manifest["epgReady"]=details("get_short_epg",[r["stream_id"] for r in catalogs["get_live_streams"]],"epgDone","stream_id")

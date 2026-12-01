@@ -6,8 +6,15 @@
       ".read": true
     },
     "catalog": {
-      ".read": true,
-      ".write": "auth != null && auth.uid === 'SUBSTITUIR_PELO_UID_DO_IMPORTADOR'"
+      ".write": "auth != null && auth.uid === 'SUBSTITUIR_PELO_UID_DO_IMPORTADOR'",
+      "current": {
+        ".read": true
+      },
+      "versions": {
+        "$generation": {
+          ".read": "$generation === root.child('catalog/current/generation').val() || (auth != null && auth.uid === 'SUBSTITUIR_PELO_UID_DO_IMPORTADOR')"
+        }
+      }
     }
   }
 }

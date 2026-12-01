@@ -87,9 +87,12 @@ def title(v,private):
 def ext(v):
     s=str(v or "")
     return s.lower() if re.fullmatch(r"[A-Za-z0-9]{1,8}",s) else "mp4"
+class InvalidDetail(RuntimeError):
+    pass
+
 def clean(action,value,private):
     if action=="get_series_info":
-        if not isinstance(value,dict) or not isinstance(value.get("episodes"),(dict,list)): raise RuntimeError("Episodios invalidos")
+        if not isinstance(value,dict) or not isinstance(value.get("episodes"),(dict,list)): raise InvalidDetail("Episodios invalidos")
         groups=value["episodes"]; groups=groups.items() if isinstance(groups,dict) else enumerate(groups)
         out={}
         for season,rows in groups:
@@ -101,7 +104,7 @@ def clean(action,value,private):
                 out.setdefault(sk,[]).append({"id":ident(r["id"]),"title":title(r.get("title"),private),"episode_num":ident(r.get("episode_num")) or "0","container_extension":ext(r.get("container_extension"))})
         return {"episodes":out} if out else {"empty":True}
     if action=="get_short_epg":
-        if not isinstance(value,dict) or not isinstance(value.get("epg_listings"),list): raise RuntimeError("Guia invalido")
+        if not isinstance(value,dict) or not isinstance(value.get("epg_listings"),list): raise InvalidDetail("Guia invalido")
         out=[]
         for r in value["epg_listings"][:12]:
             if not isinstance(r,dict): continue
@@ -214,17 +217,31 @@ def run(args,fields=None,report=None):
     def provider(action,**kw):
         params={"username":user,"password":password,"action":action};params.update(kw)
         return clean(action,http(server+"/player_api.php?"+urllib.parse.urlencode(params)),private)
-    manifest={"schema":1,"generation":generation,"updated":0,"catalogs":{},"seriesReady":0,"epgReady":0}
-    catalogs={}
-    for action in ACTIONS:
-        rows=provider(action)
-        # Avoid replacing a working catalog with an unexpected empty main list.
-        if action=="get_live_streams" and not rows: raise RuntimeError("Lista ao vivo vazia; publicacao interrompida")
-        catalogs[action]=rows
-        pages=(len(rows)+PAGE-1)//PAGE
-        for i in range(pages): publish(auth,root+"/"+action+"/p"+str(i).zfill(6),{"rows":rows[i*PAGE:(i+1)*PAGE]})
-        manifest["catalogs"][action]={"count":len(rows),"pages":pages}
-        progress(action+": "+str(len(rows))+" registros")
+    snapshot=state.get("catalogSnapshot")
+    if snapshot:
+        # Once a snapshot has been staged for publication, retry only missing details.
+        # Never rewrite catalog pages of a generation that may already be visible.
+        manifest=snapshot["manifest"].copy()
+        if manifest.get("generation")!=generation or manifest.get("schema")!=1:
+            raise RuntimeError("Checkpoint de catalogo inconsistente")
+        series_ids=snapshot["seriesIds"]; epg_ids=snapshot["epgIds"]
+        progress("Catalogos preservados; consultando apenas detalhes pendentes.")
+    else:
+        manifest={"schema":1,"generation":generation,"updated":0,"catalogs":{},"seriesReady":0,"epgReady":0}
+        catalogs={}
+        for action in ACTIONS:
+            rows=provider(action)
+            # Avoid replacing a working catalog with an unexpected empty main list.
+            if action=="get_live_streams" and not rows: raise RuntimeError("Lista ao vivo vazia; publicacao interrompida")
+            catalogs[action]=rows
+            pages=(len(rows)+PAGE-1)//PAGE
+            for i in range(pages): publish(auth,root+"/"+action+"/p"+str(i).zfill(6),{"rows":rows[i*PAGE:(i+1)*PAGE]})
+            manifest["catalogs"][action]={"count":len(rows),"pages":pages}
+            progress(action+": "+str(len(rows))+" registros")
+        series_ids=list(dict.fromkeys(r["series_id"] for r in catalogs["get_series"]))
+        epg_ids=list(dict.fromkeys(r["stream_id"] for r in catalogs["get_live_streams"])) if args.epg else []
+        state["catalogSnapshot"]={"manifest":manifest.copy(),"seriesIds":series_ids,"epgIds":epg_ids}
+        store()
     def details(action,ids,key,param):
         done=set(state[key]); ids=list(dict.fromkeys(ids)); batch={}
         def flush():
@@ -236,10 +253,16 @@ def run(args,fields=None,report=None):
             progress(action+": "+str(len(set(ids)&done))+"/"+str(len(ids))+" gravados")
         pending=[rid for rid in ids if rid not in done]
         for sweep in range(2):
-            failed=[];consecutive=0;last_error=None
+            failed=[];invalid=[];consecutive=0;last_error=None
             for rid in pending:
                 try:
                     value=provider(action,**{param:rid,**({"limit":12} if action=="get_short_epg" else {})})
+                except InvalidDetail as e:
+                    flush()
+                    invalid.append(rid);consecutive=0
+                    progress(action+" ID "+rid+": "+str(e)+" | pendente, sem inventar dados.")
+                    time.sleep(0.25)
+                    continue
                 except RetryExhausted as e:
                     flush()
                     if e.label!="Fornecedor":raise
@@ -254,19 +277,34 @@ def run(args,fields=None,report=None):
                 if len(batch)>=20 or len(encode(batch))>=4*1024*1024: flush()
                 time.sleep(0.25)
             flush()
-            if not failed:return len(set(ids)&done)
-            pending=failed
+            pending=failed+invalid
+            if not pending:return len(set(ids)&done),[]
             if sweep==0:
                 progress(action+": "+str(len(pending))+" pendentes; retomando em 60s.")
                 time.sleep(60)
-        # Do not publish a catalog that falsely claims completeness.
-        raise last_error
-    manifest["seriesReady"]=details("get_series_info",[r["series_id"] for r in catalogs["get_series"]],"seriesDone","series_id")
-    if args.epg: manifest["epgReady"]=details("get_short_epg",[r["stream_id"] for r in catalogs["get_live_streams"]],"epgDone","stream_id")
+            elif failed:
+                # Network outages still go through the bounded automatic recovery.
+                raise last_error
+        # Persistently malformed individual responses are not valid empty episodes.
+        # Leave them absent so they can be recovered later; report the exact IDs.
+        return len(set(ids)&done),pending
+    manifest["seriesReady"],series_pending=details("get_series_info",series_ids,"seriesDone","series_id")
+    if series_ids and not manifest["seriesReady"]:
+        raise RuntimeError("Nenhuma serie validada; catalogo anterior preservado")
+    manifest["epgReady"],epg_pending=details("get_short_epg",epg_ids,"epgDone","stream_id") if args.epg else (0,[])
+    manifest["seriesPending"]=len(series_pending)
+    manifest["epgPending"]=len(epg_pending)
+    manifest["complete"]=not (series_pending or epg_pending)
     manifest["updated"]=int(time.time()*1000)
+    # Keep the checkpoint before pointer publication, even if publication fails.
+    state["catalogSnapshot"]["manifest"]=manifest.copy()
+    store()
     publish(auth,"catalog/current",manifest)
-    checkpoint.unlink(missing_ok=True)
+    if manifest["complete"]:checkpoint.unlink(missing_ok=True)
     progress("PUBLICADO: "+str(manifest["seriesReady"])+" series; "+str(manifest["epgReady"])+" canais com guia. A TV pode atualizar sem Termux.")
+    if not manifest["complete"]:
+        progress("PUBLICADO COM PENDENCIAS: "+str(len(series_pending))+" series e "+str(len(epg_pending))+" guias. Progresso preservado para nova consulta.")
+    return manifest["complete"]
 def self_test():
     r=clean("get_vod_streams",[{"stream_id":1,"name":"Teste","category_id":2,"container_extension":"mkv","direct_source":"https://private/secret","password":"secret"}],("secret","user123"))
     assert r==[{"stream_id":"1","name":"Teste","category_id":"2","container_extension":"mkv"}]
@@ -312,7 +350,41 @@ def self_test():
     try:recover_run(denied,sleep=waits.append)
     except RuntimeError:assert len(calls)==1
     else:raise AssertionError("403 nao deve repetir")
-    print("OK: metadados, episodios, guia, HTTP 520, reset, retomada automatica e erros permanentes.")
+    # Integration-style regression: existing checkpoint, malformed series and guide,
+    # then recovery of only missing IDs without rewriting the visible catalog.
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as folder:
+        home=Path(folder)
+        fields={"server":"https://provider.invalid","user":"demo","iptv_password":"fake"}
+        gen="g"+"1"*20
+        fingerprint=hashlib.sha256((fields["server"]+"\0"+fields["user"]).encode()).hexdigest()
+        cp=home/".thi-iptv-cloud-progress.json"
+        cp.write_text(json.dumps({"fingerprint":fingerprint,"generation":gen,"epg":True,"seriesDone":["1"],"epgDone":[]}))
+        writes=[];calls=[];fixed=[False]
+        def fake_http(url,*a,**kw):
+            q=urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            action=q["action"][0];calls.append(action)
+            if action=="get_series":return [{"series_id":1,"name":"A"},{"series_id":2,"name":"B"}]
+            if action=="get_live_streams":return [{"stream_id":3,"name":"C"}]
+            if action=="get_series_info":
+                assert q["series_id"]==["2"]
+                return {"episodes":{"1":[{"id":22,"title":"Ep"}]}} if fixed[0] else {"episodes":None}
+            if action=="get_short_epg":return {"epg_listings":[]} if fixed[0] else {}
+            return []
+        def fake_write(auth,path,value,method="PUT"):
+            writes.append((path,json.loads(json.dumps(value)),method))
+        with patch.object(Path,"home",return_value=home),patch(__name__+".Auth",return_value=object()),patch(__name__+".http",side_effect=fake_http),patch(__name__+".publish",side_effect=fake_write),patch.object(time,"sleep"):
+            assert run(argparse.Namespace(epg=True),fields) is False
+            m=writes[-1][1]
+            assert writes[-1][0]=="catalog/current" and m["seriesReady"]==1 and m["seriesPending"]==1 and m["epgPending"]==1 and not m["complete"] and cp.exists()
+            assert not any("/get_series_info" in path for path,_,_ in writes)
+            fixed[0]=True;writes.clear();calls.clear()
+            assert run(argparse.Namespace(epg=True),fields) is True
+            assert calls==["get_series_info","get_short_epg"] and not cp.exists()
+            assert writes[-1][1]["seriesReady"]==2 and writes[-1][1]["complete"]
+            assert not any("/p000" in path for path,_,_ in writes)
+    print("OK: metadados, reconexao, checkpoint, detalhes invalidos, publicacao parcial e recuperacao sem reescrever catalogos.")
 
 def web_mode(port=8765):
     # Local-only: never expose the credentials page to the Wi-Fi network.
@@ -327,8 +399,8 @@ def web_mode(port=8765):
         with lock: state["logs"].append(msg)
     def worker(fields,epg):
         try:
-            recover_run(lambda:run(argparse.Namespace(epg=epg),fields,report),report)
-            result="Importacao concluida e publicada."
+            complete=recover_run(lambda:run(argparse.Namespace(epg=epg),fields,report),report)
+            result="Importacao concluida e publicada." if complete else "Catalogo publicado com pendencias identificadas. A TV pode atualizar."
         except Exception as e:
             result="Importacao interrompida: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__)
             print(result,flush=True)
@@ -343,7 +415,7 @@ def web_mode(port=8765):
         for key,label,typ in (("server","Servidor Xtream (HTTPS)","url"),("user","Usuario IPTV","text"),("iptv_password","Senha IPTV","password"),("key","Chave Web API Firebase","text"),("email","E-mail Firebase Authentication","email"),("firebase_password","Senha Firebase (nao e a senha IPTV)","password")):
             parts.append('<label for="'+key+'">'+label+'</label><input id="'+key+'" name="'+key+'" type="'+typ+'" value="'+esc(defaults.get(key,""))+'" required autocomplete="off" autocapitalize="none" spellcheck="false">')
             if typ=="password":parts.append('<button type="button" class="small" onclick="toggle(\''+key+'\')">Mostrar / ocultar senha</button>')
-        return """<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>thIAguinho IPTV | Firebase</title><style>*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5eaf2;font:16px system-ui,Arial}main{max-width:580px;margin:auto;padding:20px}h1{color:#74dfae;font-size:26px}h2{font-size:20px}section{background:#192637;border:1px solid #35465a;padding:18px;border-radius:14px;margin:14px 0}label{display:block;margin-top:12px;font-weight:600}input:not([type=checkbox]),button{width:100%;padding:13px;font:16px Arial;border-radius:8px;border:1px solid #536479;margin:6px 0}input{background:#f8fafc;color:#111827}button{background:#74dfae;color:#12251e;font-weight:bold}button.small{background:#26394e;color:#fff;padding:8px;font-size:14px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5}#result{font-weight:bold;color:#a5edc9;overflow-wrap:anywhere}.hint{color:#b3c2d2;font-size:14px}progress{width:100%;height:12px}</style><main><h1>thIAguinho IPTV</h1><p>Importador Firebase 0.109-R2 | Reconexao automatica | Somente neste celular</p><section><h2>Conta e importacao</h2><form id="form" method="post" action="/start" autocomplete="off"><input type="hidden" name="csrf" value=\""""+esc(csrf)+"""\">"""+''.join(parts)+"""<label><input type="checkbox" name="epg" checked> Importar tambem a programacao dos canais (EPG)</label><button id="start" type="submit">Salvar e iniciar importacao</button></form><p class="hint">Senhas somente em memoria durante a sessao. Nenhum video sera baixado. Nao precisa ligar a TV.</p></section><section><h2>Progresso</h2><div id="result">Consultando...</div><progress id="bar" hidden></progress><pre id="logs"></pre><p class="hint">Mantenha o Termux ativo. Falhas temporarias geram reconexao automatica, sem redigitar senhas. Se fechar o Termux, retome com a mesma conta e opcao de EPG.</p></section></main><script>
+        return """<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>thIAguinho IPTV | Firebase</title><style>*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5eaf2;font:16px system-ui,Arial}main{max-width:580px;margin:auto;padding:20px}h1{color:#74dfae;font-size:26px}h2{font-size:20px}section{background:#192637;border:1px solid #35465a;padding:18px;border-radius:14px;margin:14px 0}label{display:block;margin-top:12px;font-weight:600}input:not([type=checkbox]),button{width:100%;padding:13px;font:16px Arial;border-radius:8px;border:1px solid #536479;margin:6px 0}input{background:#f8fafc;color:#111827}button{background:#74dfae;color:#12251e;font-weight:bold}button.small{background:#26394e;color:#fff;padding:8px;font-size:14px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5}#result{font-weight:bold;color:#a5edc9;overflow-wrap:anywhere}.hint{color:#b3c2d2;font-size:14px}progress{width:100%;height:12px}</style><main><h1>thIAguinho IPTV</h1><p>Importador Firebase 0.109-R3 | Reconexao e publicacao com pendencias | Somente neste celular</p><section><h2>Conta e importacao</h2><form id="form" method="post" action="/start" autocomplete="off"><input type="hidden" name="csrf" value=\""""+esc(csrf)+"""\">"""+''.join(parts)+"""<label><input type="checkbox" name="epg" checked> Importar tambem a programacao dos canais (EPG)</label><button id="start" type="submit">Salvar e iniciar importacao</button></form><p class="hint">Senhas somente em memoria durante a sessao. Nenhum video sera baixado. Nao precisa ligar a TV.</p></section><section><h2>Progresso</h2><div id="result">Consultando...</div><progress id="bar" hidden></progress><pre id="logs"></pre><p class="hint">Mantenha o Termux ativo. Falhas temporarias geram reconexao automatica, sem redigitar senhas. Se fechar o Termux, retome com a mesma conta e opcao de EPG.</p></section></main><script>
 function toggle(id){var f=document.getElementById(id);f.type=f.type==='password'?'text':'password';}
 async function refresh(){try{var r=await fetch('/status',{cache:'no-store'}),s=await r.json();document.getElementById('result').textContent=s.result;document.getElementById('logs').textContent=s.logs.join('\\n');document.getElementById('start').disabled=s.running;document.getElementById('bar').hidden=!s.running;}catch(e){document.getElementById('result').textContent='Termux sem resposta. Confira se esta aberto.';}}
 document.getElementById('form').addEventListener('submit',async function(e){e.preventDefault();var f=this,b=document.getElementById('start');b.disabled=true;try{var data=new URLSearchParams(new FormData(f));var r=await fetch('/start',{method:'POST',body:data});var s=await r.json();if(!r.ok){document.getElementById('result').textContent=s.error;b.disabled=false;return;}for(var k of ['iptv_password','firebase_password']){var el=document.getElementById(k);el.value='';el.type='password';}await refresh();}catch(ex){b.disabled=false;document.getElementById('result').textContent='Falha ao enviar ao Termux.';}});

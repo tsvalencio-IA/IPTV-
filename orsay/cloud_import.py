@@ -14,7 +14,15 @@ LIMIT=32*1024*1024
 def encode(v):
     return json.dumps(v,ensure_ascii=True,separators=(",",":")).encode()
 RETRY_LOCAL=threading.local()
-RETRY_STATUS={408,429,500,502,503,504}
+RETRY_STATUS={408,429,500,502,503,504,520,521,522,523,524}
+class RetryExhausted(RuntimeError):
+    def __init__(self,label,code):
+        self.label=label;self.code=code
+        super().__init__(label+": "+code+" | limite temporario de tentativas")
+def retry_notice(msg):
+    print(msg,flush=True)
+    report=getattr(RETRY_LOCAL,"report",None)
+    if report:report(msg)
 def transient(exc):
     if isinstance(exc,urllib.error.HTTPError): return exc.code in RETRY_STATUS
     reason=exc.reason if isinstance(exc,urllib.error.URLError) else exc
@@ -31,15 +39,20 @@ def retry_call(label,operation,sleep=time.sleep):
     for attempt in range(7):
         try:return operation()
         except (urllib.error.URLError,OSError,HTTPException) as exc:
-            if not transient(exc) or attempt==6:raise
-            delay=max(min(60,2**(attempt+1))+random.uniform(0,0.5),retry_after(exc))
-            if delay>900:raise
+            if not transient(exc):raise
             code="HTTP "+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else type(exc).__name__
+            requested=retry_after(exc)
+            if attempt==6:
+                if isinstance(exc,urllib.error.HTTPError):exc.close()
+                # Respect explicit throttling and Retry-After; never resume early.
+                if code=="HTTP 429" or requested>60:raise RuntimeError(label+": "+code+" | limite do servidor; importacao pausada") from None
+                raise RetryExhausted(label,code) from None
+            delay=max(min(60,2**(attempt+1))+random.uniform(0,0.5),requested)
+            if delay>900:
+                if isinstance(exc,urllib.error.HTTPError):exc.close()
+                raise RuntimeError(label+": "+code+" | servidor solicitou espera prolongada; importacao pausada") from None
             if isinstance(exc,urllib.error.HTTPError):exc.close()
-            msg=label+": "+code+" | reconectando em "+str(round(delay))+"s ("+str(attempt+1)+"/6)"
-            print(msg,flush=True)
-            report=getattr(RETRY_LOCAL,"report",None)
-            if report:report(msg)
+            retry_notice(label+": "+code+" | reconectando em "+str(round(delay))+"s ("+str(attempt+1)+"/6)")
             sleep(delay)
 def http(url,body=None,method=None,timeout=40):
     req=urllib.request.Request(url,data=None if body is None else encode(body),method=method,headers={"Content-Type":"application/json","User-Agent":"thIAguinho-catalog/1.0"})
@@ -134,6 +147,8 @@ class Auth:
             def renew():
                 with urllib.request.urlopen(urllib.request.Request(u,data=data,headers={"Content-Type":"application/x-www-form-urlencoded"}),timeout=40) as r:return json.load(r)
             try:v=retry_call("Renovacao Firebase",renew)
+            except RetryExhausted: raise
+            except RuntimeError: raise
             except Exception: raise RuntimeError("Falha ao renovar autenticacao Firebase") from None
             self.token=v["id_token"]; self.refresh=v["refresh_token"]; self.until=time.monotonic()+int(v.get("expires_in",3600))-120
         return self.token
@@ -148,6 +163,18 @@ def publish(auth,path,value,method="PUT"):
     try:retry_call("Gravacao Firebase",write_batch)
     except urllib.error.HTTPError as e: raise RuntimeError("Firebase HTTP "+str(e.code)) from None
     except (urllib.error.URLError,OSError,HTTPException) as e:raise RuntimeError("Gravacao Firebase: "+type(e).__name__+" apos tentativas") from None
+def recover_run(operation,report=None,sleep=time.sleep):
+    # Whole-operation recovery reuses credentials in RAM and the confirmed checkpoint.
+    # A persistent outage is bounded; permanent authentication/permission errors stop.
+    RETRY_LOCAL.report=report
+    for cycle in range(4):
+        try:return operation()
+        except RetryExhausted as e:
+            if cycle==3:raise
+            delay=60*(2**cycle)
+            retry_notice(str(e)+" | retomada automatica em "+str(delay)+"s ("+str(cycle+1)+"/3). Senhas mantidas nesta sessao.")
+            sleep(delay)
+
 def run(args,fields=None,report=None):
     RETRY_LOCAL.report=report
     def progress(message):
@@ -207,17 +234,33 @@ def run(args,fields=None,report=None):
                 rid=k[1:];state[key].append(rid);done.add(rid)
             store();batch.clear()
             progress(action+": "+str(len(set(ids)&done))+"/"+str(len(ids))+" gravados")
-        for i,rid in enumerate(ids,1):
-            if rid in done: continue
-            try:
-                value=provider(action,**{param:rid,**({"limit":12} if action=="get_short_epg" else {})})
-            except Exception:
-                flush();raise
-            batch["i"+rid]=value
-            if len(batch)>=20 or len(encode(batch))>=4*1024*1024: flush()
-            time.sleep(0.25)
-        flush()
-        return len(set(ids)&done)
+        pending=[rid for rid in ids if rid not in done]
+        for sweep in range(2):
+            failed=[];consecutive=0;last_error=None
+            for rid in pending:
+                try:
+                    value=provider(action,**{param:rid,**({"limit":12} if action=="get_short_epg" else {})})
+                except RetryExhausted as e:
+                    flush()
+                    if e.label!="Fornecedor":raise
+                    failed.append(rid);last_error=e;consecutive+=1
+                    progress(action+" ID "+rid+": pendente; nova tentativa ao final.")
+                    if consecutive>=3:raise e
+                    continue
+                except Exception:
+                    flush();raise
+                consecutive=0
+                batch["i"+rid]=value
+                if len(batch)>=20 or len(encode(batch))>=4*1024*1024: flush()
+                time.sleep(0.25)
+            flush()
+            if not failed:return len(set(ids)&done)
+            pending=failed
+            if sweep==0:
+                progress(action+": "+str(len(pending))+" pendentes; retomando em 60s.")
+                time.sleep(60)
+        # Do not publish a catalog that falsely claims completeness.
+        raise last_error
     manifest["seriesReady"]=details("get_series_info",[r["series_id"] for r in catalogs["get_series"]],"seriesDone","series_id")
     if args.epg: manifest["epgReady"]=details("get_short_epg",[r["stream_id"] for r in catalogs["get_live_streams"]],"epgDone","stream_id")
     manifest["updated"]=int(time.time()*1000)
@@ -242,7 +285,34 @@ def self_test():
     assert transient(urllib.error.HTTPError("https://example.invalid",503,"",{},None))
     assert not transient(urllib.error.HTTPError("https://example.invalid",403,"",{},None))
     assert not transient(urllib.error.URLError(ssl.SSLCertVerificationError("simulado")))
-    print("OK: metadados, episodios, guia e recuperacao de conexao simulada.")
+    assert transient(urllib.error.HTTPError("https://example.invalid",520,"",{},None))
+    assert transient(urllib.error.HTTPError("https://example.invalid",524,"",{},None))
+    calls=[];waits=[]
+    def flaky520():
+        calls.append(1)
+        if len(calls)<3:raise urllib.error.HTTPError("https://example.invalid",520,"",{},None)
+        return "ok"
+    assert retry_call("Fornecedor",flaky520,waits.append)=="ok" and len(calls)==3
+    calls.clear();waits.clear()
+    def lost():
+        calls.append(1)
+        raise ConnectionResetError("simulado")
+    try:retry_call("Gravacao Firebase",lost,waits.append)
+    except RetryExhausted as e:assert e.label=="Gravacao Firebase" and len(calls)==7 and len(waits)==6
+    else:raise AssertionError("deveria esgotar tentativas")
+    calls.clear();waits.clear()
+    def resume():
+        calls.append(1)
+        if len(calls)<3:raise RetryExhausted("Fornecedor","HTTP 520")
+        return "retomado"
+    assert recover_run(resume,sleep=waits.append)=="retomado" and waits==[60,120]
+    calls.clear()
+    def denied():
+        calls.append(1);raise RuntimeError("Firebase HTTP 403")
+    try:recover_run(denied,sleep=waits.append)
+    except RuntimeError:assert len(calls)==1
+    else:raise AssertionError("403 nao deve repetir")
+    print("OK: metadados, episodios, guia, HTTP 520, reset, retomada automatica e erros permanentes.")
 
 def web_mode(port=8765):
     # Local-only: never expose the credentials page to the Wi-Fi network.
@@ -257,7 +327,7 @@ def web_mode(port=8765):
         with lock: state["logs"].append(msg)
     def worker(fields,epg):
         try:
-            run(argparse.Namespace(epg=epg),fields,report)
+            recover_run(lambda:run(argparse.Namespace(epg=epg),fields,report),report)
             result="Importacao concluida e publicada."
         except Exception as e:
             result="Importacao interrompida: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__)
@@ -273,7 +343,7 @@ def web_mode(port=8765):
         for key,label,typ in (("server","Servidor Xtream (HTTPS)","url"),("user","Usuario IPTV","text"),("iptv_password","Senha IPTV","password"),("key","Chave Web API Firebase","text"),("email","E-mail Firebase Authentication","email"),("firebase_password","Senha Firebase (nao e a senha IPTV)","password")):
             parts.append('<label for="'+key+'">'+label+'</label><input id="'+key+'" name="'+key+'" type="'+typ+'" value="'+esc(defaults.get(key,""))+'" required autocomplete="off" autocapitalize="none" spellcheck="false">')
             if typ=="password":parts.append('<button type="button" class="small" onclick="toggle(\''+key+'\')">Mostrar / ocultar senha</button>')
-        return """<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>thIAguinho IPTV | Firebase</title><style>*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5eaf2;font:16px system-ui,Arial}main{max-width:580px;margin:auto;padding:20px}h1{color:#74dfae;font-size:26px}h2{font-size:20px}section{background:#192637;border:1px solid #35465a;padding:18px;border-radius:14px;margin:14px 0}label{display:block;margin-top:12px;font-weight:600}input:not([type=checkbox]),button{width:100%;padding:13px;font:16px Arial;border-radius:8px;border:1px solid #536479;margin:6px 0}input{background:#f8fafc;color:#111827}button{background:#74dfae;color:#12251e;font-weight:bold}button.small{background:#26394e;color:#fff;padding:8px;font-size:14px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5}#result{font-weight:bold;color:#a5edc9;overflow-wrap:anywhere}.hint{color:#b3c2d2;font-size:14px}progress{width:100%;height:12px}</style><main><h1>thIAguinho IPTV</h1><p>Importador Firebase 0.109 | Somente neste celular</p><section><h2>Conta e importacao</h2><form id="form" method="post" action="/start" autocomplete="off"><input type="hidden" name="csrf" value=\""""+esc(csrf)+"""\">"""+''.join(parts)+"""<label><input type="checkbox" name="epg" checked> Importar tambem a programacao dos canais (EPG)</label><button id="start" type="submit">Salvar e iniciar importacao</button></form><p class="hint">Senhas somente em memoria durante a sessao. Nenhum video sera baixado. Nao precisa ligar a TV.</p></section><section><h2>Progresso</h2><div id="result">Consultando...</div><progress id="bar" hidden></progress><pre id="logs"></pre><p class="hint">Mantenha o Termux ativo. Se interromper, execute novamente com a mesma conta e opcao de EPG para retomar.</p></section></main><script>
+        return """<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>thIAguinho IPTV | Firebase</title><style>*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5eaf2;font:16px system-ui,Arial}main{max-width:580px;margin:auto;padding:20px}h1{color:#74dfae;font-size:26px}h2{font-size:20px}section{background:#192637;border:1px solid #35465a;padding:18px;border-radius:14px;margin:14px 0}label{display:block;margin-top:12px;font-weight:600}input:not([type=checkbox]),button{width:100%;padding:13px;font:16px Arial;border-radius:8px;border:1px solid #536479;margin:6px 0}input{background:#f8fafc;color:#111827}button{background:#74dfae;color:#12251e;font-weight:bold}button.small{background:#26394e;color:#fff;padding:8px;font-size:14px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5}#result{font-weight:bold;color:#a5edc9;overflow-wrap:anywhere}.hint{color:#b3c2d2;font-size:14px}progress{width:100%;height:12px}</style><main><h1>thIAguinho IPTV</h1><p>Importador Firebase 0.109-R2 | Reconexao automatica | Somente neste celular</p><section><h2>Conta e importacao</h2><form id="form" method="post" action="/start" autocomplete="off"><input type="hidden" name="csrf" value=\""""+esc(csrf)+"""\">"""+''.join(parts)+"""<label><input type="checkbox" name="epg" checked> Importar tambem a programacao dos canais (EPG)</label><button id="start" type="submit">Salvar e iniciar importacao</button></form><p class="hint">Senhas somente em memoria durante a sessao. Nenhum video sera baixado. Nao precisa ligar a TV.</p></section><section><h2>Progresso</h2><div id="result">Consultando...</div><progress id="bar" hidden></progress><pre id="logs"></pre><p class="hint">Mantenha o Termux ativo. Falhas temporarias geram reconexao automatica, sem redigitar senhas. Se fechar o Termux, retome com a mesma conta e opcao de EPG.</p></section></main><script>
 function toggle(id){var f=document.getElementById(id);f.type=f.type==='password'?'text':'password';}
 async function refresh(){try{var r=await fetch('/status',{cache:'no-store'}),s=await r.json();document.getElementById('result').textContent=s.result;document.getElementById('logs').textContent=s.logs.join('\\n');document.getElementById('start').disabled=s.running;document.getElementById('bar').hidden=!s.running;}catch(e){document.getElementById('result').textContent='Termux sem resposta. Confira se esta aberto.';}}
 document.getElementById('form').addEventListener('submit',async function(e){e.preventDefault();var f=this,b=document.getElementById('start');b.disabled=true;try{var data=new URLSearchParams(new FormData(f));var r=await fetch('/start',{method:'POST',body:data});var s=await r.json();if(!r.ok){document.getElementById('result').textContent=s.error;b.disabled=false;return;}for(var k of ['iptv_password','firebase_password']){var el=document.getElementById(k);el.value='';el.type='password';}await refresh();}catch(ex){b.disabled=false;document.getElementById('result').textContent='Falha ao enviar ao Termux.';}});

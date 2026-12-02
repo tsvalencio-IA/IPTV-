@@ -7,7 +7,7 @@
 <BigListIcon itemtype="string">icon/icon.png</BigListIcon>
 <category itemtype="string">video</category>
 <autoUpdate itemtype="boolean">n</autoUpdate>
-<ver itemtype="string">0.110</ver>
+<ver itemtype="string">0.111</ver>
 <fullwidget itemtype="boolean">y</fullwidget>
 <type itemtype="string">user</type>
 <srcctl itemtype="boolean">y</srcctl>

@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 WIDGET = ROOT / "widget"
 APP = "thIAguinhoIPTV.zip"
-VERSION = "0.113"
+VERSION = "0.114"
 PACKAGE = APP
 ACTIONS = {"get_live_streams", "get_live_categories", "get_vod_streams",
            "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "get_vod_info", "get_short_epg", "m3u"}

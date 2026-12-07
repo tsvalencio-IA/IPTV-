@@ -13,7 +13,7 @@ const server=http.createServer((req,res)=>{let name=req.url.split("?")[0].slice(
 (async()=>{await new Promise(r=>server.listen(0,"127.0.0.1",r));let browser;
 try{browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1280,height:720}});let phone=0,errors=[];page.on("pageerror",e=>errors.push(e.message));await page.route("http://192.0.2.1/**",r=>{phone++;return r.abort();});await page.route("https://provider.invalid/**",r=>r.abort());await page.addInitScript(({owner,channels,categories,series,episodes,movies})=>{localStorage.setItem("thi.orsay.cloudOpt","false");localStorage.setItem("thi.orsay.account",JSON.stringify(owner));for(const [k,v] of Object.entries({get_live_streams:channels,get_live_categories:categories,get_series:series,get_series_categories:categories,get_vod_streams:movies,get_vod_categories:categories,"get_series_info.42":episodes})){localStorage.setItem("thi.orsay.cache."+k,JSON.stringify({owner,at:Date.now(),value:v}));}}, {owner,channels,categories,series,episodes,movies});
 await page.goto("http://127.0.0.1:"+server.address().port);await page.waitForFunction(()=>document.activeElement.id==="live");
-const nativeCalls=await page.evaluate(()=>{const calls=[];window.Common={API:{Plugin:function(){this.SetBannerState=v=>calls.push(["banner",v]);this.unregistKey=v=>calls.push(["release",v]);this.registKey=v=>calls.push(["register",v]);}}};window.onShow();return calls;});assert.deepEqual(nativeCalls,[["banner",0],["register",7],["register",11],["register",27],["register",68],["register",65]]);
+const nativeCalls=await page.evaluate(()=>{const calls=[];window.Common={API:{Plugin:function(){this.SetBannerState=v=>calls.push(["banner",v]);this.unregistKey=v=>calls.push(["release",v]);this.registKey=v=>calls.push(["register",v]);}}};window.onShow();return calls;});assert.deepEqual(nativeCalls,[["banner",0],["register",7],["register",11],["register",27],["register",108],["register",20],["register",21],["register",22],["register",68],["register",65]]);
 assert.deepEqual(await page.evaluate(()=>{var p=document.getElementById("nativeAudio"),v=20,m=0;p.SetVolumeWithKey=k=>{v+=k===0?1:-1;return true;};p.GetVolume=()=>v;p.GetUserMute=()=>m;p.SetUserMute=k=>{m=k;return true;};function send(k){document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:k,cancelable:true}));}send(7);send(7);send(11);send(449);return [v,m,document.getElementById("volumeOSD").textContent];}),[21,1,"Sem som"]);
 const key=async(k)=>page.keyboard.press(k);const focused=()=>page.evaluate(()=>document.activeElement.id);await key("ArrowDown");assert.equal(await focused(),"series");await key("ArrowRight");assert.equal(await focused(),"fav");await key("ArrowUp");assert.equal(await focused(),"movies");await key("ArrowLeft");assert.equal(await focused(),"live");await key("Enter");await page.waitForSelector("#catalog",{state:"visible"});
 assert.equal(await page.locator("#items button").count(),8);assert.equal(await page.evaluate(()=>document.activeElement._row),0);
@@ -27,11 +27,11 @@ await key("Escape");await key("Escape");
 await page.locator("#recent").click();
 const before=await page.evaluate(()=>({account:localStorage.getItem("thi.orsay.account"),favorites:localStorage.getItem("thi.orsay.favorites"),recent:JSON.parse(localStorage.getItem("thi.orsay.recent")||"[]")}));
 assert.ok(before.recent.length>1);
-page.on("dialog",d=>d.accept());
+const remote=async code=>page.evaluate(code=>document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:code,bubbles:true,cancelable:true})),code);
 await page.locator("#items button").first().focus();
-await page.locator("#recentRemove").click();
+await remote(5);assert.equal(await focused(),"itemActions");await remote(29443);await page.waitForSelector("#appConfirm",{state:"visible"});await remote(29461);await remote(29443);await page.waitForSelector("#confirmYes",{state:"visible"});await remote(5);await remote(29443);
 assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem("thi.orsay.recent")).length),before.recent.length-1);
-await page.locator("#recentClear").click();
+await page.locator("#recentClear").click();await page.waitForSelector("#confirmYes",{state:"visible"});await remote(5);await remote(29443);
 assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("thi.orsay.recent"))),[]);
 assert.equal(await page.evaluate(()=>localStorage.getItem("thi.orsay.account")),before.account);
 assert.equal(await page.evaluate(()=>localStorage.getItem("thi.orsay.favorites")),before.favorites);
@@ -40,7 +40,7 @@ await page.evaluate(()=>{var owner=JSON.parse(localStorage.getItem("thi.orsay.ac
 await page.reload();await page.waitForSelector("#home",{state:"visible"});
 // Existing init script seeds only account/catalogs, not quick/history.
 await page.evaluate(()=>{HTMLMediaElement.prototype.play=function(){this.dispatchEvent(new Event("playing"));return Promise.resolve();};HTMLMediaElement.prototype.pause=function(){};HTMLMediaElement.prototype.load=function(){};Object.defineProperty(HTMLMediaElement.prototype,"currentTime",{configurable:true,get:function(){return Date.now()/1000;}});});
-await page.locator("#multiOpen").click();await page.locator("#quadStart").click();
+await page.locator("#multiOpen").click();await page.locator("#quadStart").click();await page.waitForSelector("#confirmYes",{state:"visible"});await remote(5);await remote(29443);
 await page.waitForSelector("#dual",{state:"visible"});
 assert.equal(await page.locator("#dual video").count(),4);
 await page.waitForFunction(()=>document.getElementById("dualStatus").textContent.indexOf("4 videos confirmados")>=0);

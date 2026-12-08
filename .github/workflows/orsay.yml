@@ -1,7 +1,7 @@
 name: Build Orsay candidate
 on:
   push:
-    branches: [orsay-native, orsay-cloud, orsay-remote-0110, orsay-player-0111, orsay-vod-0112, orsay-series-0113, orsay-connect-0114]
+    branches: [orsay-native, orsay-cloud, orsay-remote-0110, orsay-player-0111, orsay-vod-0112, orsay-series-0113, orsay-connect-0114, orsay-vod-0116]
     paths: ['orsay/**', '.github/workflows/orsay.yml']
   workflow_dispatch:
 jobs:

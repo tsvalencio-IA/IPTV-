@@ -1,0 +1,11 @@
+{
+  "id": "br.com.thiaguinho.iptvfacil",
+  "version": "0.1.0",
+  "vendor": "thIAguinho Solucoes",
+  "type": "web",
+  "main": "index.html",
+  "title": "IPTV Facil",
+  "icon": "icon.png",
+  "disableBackHistoryAPI": true,
+  "resolution": "1920x1080"
+}

@@ -1,0 +1,32 @@
+name: Build LG webOS IPTV Facil
+on:
+  push:
+    branches: [webos-facil-010]
+    paths: ['webos/**', '.github/workflows/webos.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check webos/app/app.js
+      - run: node --check webos/test.cjs
+      - name: Browser regression with synthetic data
+        run: |
+          npm install --prefix "$RUNNER_TEMP/webos-test" --no-save playwright@1.51.1
+          "$RUNNER_TEMP/webos-test/node_modules/.bin/playwright" install chromium
+          NODE_PATH="$RUNNER_TEMP/webos-test/node_modules" node webos/test.cjs
+      - name: Build IPK using official LG CLI
+        run: |
+          npm install -g @webos-tools/cli
+          mkdir -p dist
+          ares-package webos/app -o dist
+          ls -l dist/*.ipk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IPTV-Facil-LG-webOS-0.1.0
+          path: dist/*.ipk
+          if-no-files-found: error

@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
-BASE="https://raw.githubusercontent.com/tsvalencio-IA/IPTV-/orsay-cloud/orsay"
+BASE="https://raw.githubusercontent.com/tsvalencio-IA/IPTV-/orsay-single-0118/orsay"
 DIR="$HOME/thiaguinho-orsay-cloud"
 mkdir -p "$DIR/widget"
 for f in installer.py widget/index.html widget/config.xml widget/widget.info widget/app.js widget/style.css; do

@@ -17,3 +17,11 @@
 
 /* 0.115: TV-first focus and direct action controls */
 #ui button:focus,#ui input:focus,#appConfirm button:focus{outline:2px solid #f5faff;border-color:#71e9ba;background:#285b55;color:#fff}#toolbar input{width:260px}#toolbar #filter{width:160px}#toolbar button{padding:6px 9px;margin-right:3px;max-width:190px}#toolbar.recentToolbar input{width:200px}#toolbar.recentToolbar #filter{width:140px}#toolbar.recentToolbar button{font-size:17px;padding:5px 6px}#quickItems .slotEdit,#quickItems .slotRemove{display:inline-block;width:281px;height:54px;margin:3px 4px 0 0;font-size:21px;padding:7px 14px}#quickItems .slotRemove:disabled{opacity:.45}#quickItems .quickCard:focus{border-color:#fff;background:#285b55}#appConfirm button:focus{border:3px solid #fff}#foot{color:#aec1d0;font-size:17px}
+
+/* Orsay: tamanhos fixos para leitura a distancia, sem depender de Flexbox. */
+#home .tiles{width:1210px;white-space:nowrap}
+#home .tile{width:380px;height:150px;margin:4px 12px 4px 0;text-align:left}
+#home .tile strong{font-size:31px}
+#home .tile small{font-size:20px}
+#home .recentBar button{width:380px;margin-right:12px}
+#diagnostics button{margin:5px}

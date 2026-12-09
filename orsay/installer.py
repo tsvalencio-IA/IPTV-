@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 WIDGET = ROOT / "widget"
 APP = "thIAguinhoIPTV.zip"
-VERSION = "0.124"
+VERSION = "0.125"
 PACKAGE = APP
 ACTIONS = {"get_live_streams", "get_live_categories", "get_vod_streams",
            "get_vod_categories", "get_series", "get_series_categories", "get_series_info", "get_vod_info", "get_short_epg", "m3u"}
@@ -32,18 +32,33 @@ LIMIT = 32 * 1024 * 1024
 def png_icon():
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name+data)&0xffffffff)
+    # Legacy widget: fixed-size, opaque RGB PNG with antialiased geometric artwork.
+    def inside_round(x, y, a, b, w, h, r):
+        u = max(a+r-x, 0, x-(a+w-r))
+        v = max(b+r-y, 0, y-(b+h-r))
+        return u*u+v*v <= r*r
+
+    def draw(x,y):
+        shade = max(0, 27-int((abs(x-35)+abs(y-20))*0.25))
+        c = (8+shade//3, 18+shade//2, 32+shade)
+        if inside_round(x,y,19,15,77,61,15):
+            c = (19,68,77)
+        if inside_round(x,y,23,19,69,53,12):
+            c = (15,38,56)
+            if x+y>118:
+                c = (16,43,60)
+        if 48<=x<=72 and abs(y-45.5)<=0.62*(72-x):
+            c = (115,249,190) if y<46 else (67,218,181)
+        if inside_round(x,y,39,81,37,5,2.4):
+            c = (62,216,181)
+        return c
+
     rows = []
     for y in range(95):
         row = bytearray()
         for x in range(115):
-            c = (16,24,38)
-            if 12 <= x <= 102 and 12 <= y <= 72:
-                c = (83,220,159) if (x<17 or x>97 or y<17 or y>67) else (31,50,67)
-            if 43 <= x <= 74 and 25 <= y <= 60 and abs(y-42)<= (74-x)*0.55:
-                c = (83,220,159)
-            if 42 <= x <= 72 and 78 <= y <= 83:
-                c = (83,220,159)
-            row.extend(c)
+            px = [draw(x+dx,y+dy) for dx in (0.25,0.75) for dy in (0.25,0.75)]
+            row.extend(sum(c[i] for c in px)//4 for i in range(3))
         rows.append(b"\x00"+bytes(row))
     return (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",115,95,8,2,0,0,0))
             +chunk(b"IDAT",zlib.compress(b"".join(rows)))+chunk(b"IEND",b""))
@@ -51,10 +66,14 @@ def png_icon():
 def build(boot=None):
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        def add(name, data):
+            info=zipfile.ZipInfo(name, date_time=(2026,12,9,0,0,0))
+            info.compress_type=zipfile.ZIP_DEFLATED
+            z.writestr(info,data)
         for name in ("index.html", "config.xml", "widget.info", "app.js", "style.css"):
-            z.writestr(name,(WIDGET/name).read_bytes())
-        z.writestr("icon/icon.png",png_icon())
-        z.writestr("bootstrap.js","var ORSAY_BOOT = "+json.dumps(boot or {},ensure_ascii=True)+";\n")
+            add(name,(WIDGET/name).read_bytes())
+        add("icon/icon.png",png_icon())
+        add("bootstrap.js","var ORSAY_BOOT = "+json.dumps(boot or {},ensure_ascii=True)+";\n")
     return b.getvalue()
 
 def manifest(ip, size, port=80, fresh=False):
@@ -102,7 +121,7 @@ def page(ip, token, port, message="", defaults=None):
     url="http://"+ip+(":"+str(port) if port!=80 else "")
     return ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Instalador thIAguinho IPTV</title><style>body{margin:0;background:#111827;color:#edf2f7;font:17px Arial}main{max-width:520px;margin:auto;padding:22px}h1{color:#71e1a7;font-size:26px}label{display:block;margin-top:12px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:17px Arial;margin-top:5px;border-radius:7px;border:1px solid #65758a}button{background:#71e1a7;font-weight:bold}strong{color:#71e1a7}p{line-height:1.45}</style><main>
-<h1>thIAguinho IPTV • Samsung Orsay 0.124</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>Instalador revisado: servidor e usuario preenchidos quando informados no comando. Digite somente a senha IPTV para transferir a conta, se necessario. O catalogo Firebase ja publicado nao sera importado novamente.</p><p>1. Salve a conta, se precisar transferi-la. 2. Sincronize pelo IP acima na TV. 3. Abra o aplicativo e use Receber conta do celular somente se necessario. Use uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
+<h1>thIAguinho IPTV • Samsung Orsay 0.125</h1><p>IP para a televisão: <strong style="font-size:29px">"""+html.escape(ip)+"""</strong></p><p>Instalador revisado: servidor e usuario preenchidos quando informados no comando. Digite somente a senha IPTV para transferir a conta, se necessario. O catalogo Firebase ja publicado nao sera importado novamente.</p><p>1. Salve a conta, se precisar transferi-la. 2. Sincronize pelo IP acima na TV. 3. Abra o aplicativo e use Receber conta do celular somente se necessario. Use uma rede Wi-Fi privada.</p><p style="background:#263e34;padding:12px;border-radius:8px;font-weight:bold;color:#a4f4bf">"""+html.escape(message or "Preencha os dados ou confira o estado abaixo.")+"""</p>
 <form method="POST" action="/setup"><input type="hidden" name="csrf" value=\""""+html.escape(token)+"""\">
 <label>Servidor Xtream</label><input name="server" type="url" value=\""""+server_value+"""\" placeholder="https://servidor.exemplo" autocomplete="off">
 <label>Usuário</label><input name="user" value=\""""+user_value+"""\" autocomplete="off" autocapitalize="none" spellcheck="false"><label>Senha IPTV</label><input id="iptvPass" name="pass" type="password" autocomplete="off"><button type="button" onclick="var p=document.getElementById('iptvPass');p.type=p.type==='password'?'text':'password'">Mostrar / ocultar senha</button>
@@ -329,13 +348,13 @@ def main():
         if a.tv_ip: ipaddress.IPv4Address(a.tv_ip)
         if ipaddress.IPv4Address(ip).is_loopback or ipaddress.IPv4Address(ip).is_unspecified: raise ValueError()
     except (OSError,ValueError):
-        print("Não consegui detectar o IP Wi-Fi. Veja nas configurações do celular e execute novamente com --ip SEU_IP."); return
+        print("Não consegui detectar o IP Wi-Fi. Veja nas configurações do celular e execute novamente com --ip SEU_IP."); raise SystemExit(2)
     if a.port!=80:
         print("ATENÇÃO: a TV pode aceitar apenas porta 80. Porta alternativa serve para diagnóstico.")
     try: server=ThreadingHTTPServer(("0.0.0.0",a.port),Handler)
     except OSError as e:
         print("FALHA ao abrir porta",a.port,":",e)
-        print("Não altere o firmware nem faça root. Envie este erro para definirmos a alternativa."); return
+        print("Não altere o firmware nem faça root. Envie este erro para definirmos a alternativa."); raise SystemExit(3)
     server.state=State(ip,a.port,a.tv_ip,a.fresh)
     server.state.defaults={"server":os.environ.get("THI_SERVER",""),"user":os.environ.get("THI_USER","")}
     suffix=":"+str(a.port) if a.port!=80 else ""

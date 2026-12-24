@@ -1,0 +1,33 @@
+name: IPTV Samsung | somente filmes
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 8 * * *' # 05:23 BRT
+permissions:
+  contents: read
+concurrency:
+  group: iptv-movies-main
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.repository == 'tsvalencio-IA/IPTV-' && github.ref == 'refs/heads/main' && vars.IPTV_MOVIES_ENABLED == 'yes' && vars.IPTV_SPARK_VERIFIED == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Teste local (sem segredos ou rede)
+        run: python3 orsay/cloud_movies_auto.py --self-test
+      - name: Atualizar somente metadados autorizados de filmes
+        env:
+          IPTV_MOVIES_ENABLED: ${{ vars.IPTV_MOVIES_ENABLED }}
+          IPTV_SPARK_VERIFIED: ${{ vars.IPTV_SPARK_VERIFIED }}
+          IPTV_SERVER: ${{ secrets.IPTV_SERVER }}
+          IPTV_USERNAME: ${{ secrets.IPTV_USERNAME }}
+          IPTV_PASSWORD: ${{ secrets.IPTV_PASSWORD }}
+          FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
+          FIREBASE_EMAIL: ${{ secrets.FIREBASE_EMAIL }}
+          FIREBASE_PASSWORD: ${{ secrets.FIREBASE_PASSWORD }}
+          FIREBASE_UID: ${{ secrets.FIREBASE_UID }}
+        run: python3 orsay/cloud_movies_auto.py --actions
